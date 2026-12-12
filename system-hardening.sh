@@ -57,6 +57,8 @@ check_space() { [ "$(df / | awk 'NR==2 {print $4}')" -lt 204800 ] && { ui_fail "
 
 # --- 系统与网络辅助 ---
 OS_ID=""; OS_VERSION_ID=""; OS_CODENAME=""; OS_ID_LIKE=""; APT_UPDATED=0; YUM_CACHED=0
+SYSCTL_DROPIN="/etc/sysctl.d/99zz-sec-toolbox.conf"
+SYSCTL_MARKER='# Managed by Linux Server Toolbox system-hardening.sh'
 
 load_os_release() {
     if [ -f /etc/os-release ]; then
@@ -88,7 +90,7 @@ init_network_insight() {
     if command -v curl >/dev/null 2>&1; then
         if curl -s --connect-timeout 2 https://www.baidu.com >/dev/null 2>&1 || curl -s --connect-timeout 2 https://www.google.com >/dev/null 2>&1; then tcp_status="${GREEN}TCP${RESET}"; else tcp_status="${RED}TCP(阻断)${RESET}"; fi
     elif command -v wget >/dev/null 2>&1; then
-        if wget -q --spider --timeout=2 https://www.baidu.com >/dev/null 2>&1 || wget -q --spider --timeout=2 https://www.google.com >/dev/null 2>&1; then tcp_status="${GREEN}TCP${RESET}"; else tcp_status="${RED}TCP(阻断)${RESET}"; fi
+        if wget -q --max-redirect=0 --spider --timeout=2 https://www.baidu.com >/dev/null 2>&1 || wget -q --max-redirect=0 --spider --timeout=2 https://www.google.com >/dev/null 2>&1; then tcp_status="${GREEN}TCP${RESET}"; else tcp_status="${RED}TCP(阻断)${RESET}"; fi
     else tcp_status="${GREY}TCP(未检测: 缺少 curl/wget)${RESET}"; fi
 
     if command -v nslookup >/dev/null 2>&1; then
@@ -261,6 +263,66 @@ add_item() {
 
 is_eol() { if [ -f /etc/os-release ]; then . /etc/os-release; [[ "$ID" == "debian" && "$VERSION_ID" -lt 10 ]] && return 0; [[ "$ID" == "ubuntu" && "${VERSION_ID%%.*}" -lt 16 ]] && return 0; [[ "$ID" == "centos" && "$VERSION_ID" -lt 7 ]] && return 0; fi; return 1; }
 
+chrony_is_active() {
+    systemctl is-active --quiet chronyd 2>/dev/null ||
+        systemctl is-active --quiet chrony 2>/dev/null ||
+        systemctl is-active --quiet systemd-timesyncd 2>/dev/null
+}
+
+sysctl_persist_set() {
+    local key="$1" value="$2" dir tmp backup had_file=0 expected previous runtime_restored=1
+    case "$key=$value" in
+        net.ipv4.conf.all.accept_redirects=0|net.ipv4.tcp_syncookies=1|net.ipv4.conf.all.log_martians=1) ;;
+        *) ui_fail "拒绝未允许的 sysctl 项: $key"; return 1 ;;
+    esac
+    dir=$(dirname -- "$SYSCTL_DROPIN")
+    [ -d "$dir" ] || { ui_fail "sysctl 配置目录不存在: $dir"; return 1; }
+    if [ -L "$SYSCTL_DROPIN" ] || { [ -e "$SYSCTL_DROPIN" ] && [ ! -f "$SYSCTL_DROPIN" ]; }; then
+        ui_fail "拒绝覆盖非普通 sysctl 配置文件: $SYSCTL_DROPIN"; return 1
+    fi
+    previous=$(sysctl -n "$key" 2>/dev/null) || { ui_fail "无法读取当前 sysctl 值: $key"; return 1; }
+    tmp=$(mktemp "$dir/.sec-toolbox-sysctl.XXXXXX") || return 1
+    if [ -e "$SYSCTL_DROPIN" ]; then
+        grep -qxF "$SYSCTL_MARKER" "$SYSCTL_DROPIN" || {
+            rm -f -- "$tmp"
+            ui_fail "现有文件不属于本工具，未覆盖: $SYSCTL_DROPIN"
+            return 1
+        }
+        backup=$(mktemp "$dir/.sec-toolbox-sysctl-backup.XXXXXX") || { rm -f -- "$tmp"; return 1; }
+        cp -p -- "$SYSCTL_DROPIN" "$backup" || { rm -f -- "$tmp" "$backup"; return 1; }
+        had_file=1
+        awk -v key="$key" -v replacement="$key = $value" '
+            {
+                active = $0
+                sub(/[[:space:]]*#.*/, "", active)
+                separator = index(active, "=")
+                lhs = separator ? substr(active, 1, separator - 1) : ""
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+                if (lhs == key) { if (!done++) print replacement; next }
+            }
+            { print }
+            END { if (!done) print replacement }
+        ' "$SYSCTL_DROPIN" >"$tmp" || { rm -f -- "$tmp" "$backup"; return 1; }
+    else
+        printf '%s\n%s = %s\n' "$SYSCTL_MARKER" "$key" "$value" >"$tmp" || { rm -f -- "$tmp"; return 1; }
+    fi
+    chmod 0644 "$tmp" && mv -f -- "$tmp" "$SYSCTL_DROPIN" || {
+        rm -f -- "$tmp" "${backup:-}"
+        return 1
+    }
+    if ! sysctl -w "$key=$value" >/dev/null 2>&1 ||
+       ! expected=$(sysctl -n "$key" 2>/dev/null) || [ "$expected" != "$value" ]; then
+        sysctl -w "$key=$previous" >/dev/null 2>&1 || runtime_restored=0
+        if [ "$had_file" = 1 ]; then mv -f -- "$backup" "$SYSCTL_DROPIN" || ui_fail "配置回滚失败，请手动恢复 $backup"
+        else rm -f -- "$SYSCTL_DROPIN"; fi
+        ui_fail "sysctl $key=$value 未生效，持久配置已回滚。"
+        [ "$runtime_restored" = 1 ] || ui_fail "运行时值 $key 未能恢复，请检查内核状态。"
+        return 1
+    fi
+    [ "$had_file" = 0 ] || rm -f -- "$backup"
+    ui_ok "$key=$value 已生效并写入 $SYSCTL_DROPIN"
+}
+
 # === [关键补全] 所有项目的优点和风险描述全部填满，无省略 ===
 init_audit() {
     # 1. 基础优化
@@ -294,7 +356,7 @@ init_audit() {
     add_item "记录恶意数据包" "监控 Martian 来源包" "增加系统日志量" "sysctl net.ipv4.conf.all.log_martians 2>/dev/null | grep -q '= 1'" "FALSE"
 
     # 7. 审计与更新
-    add_item "时间同步(Chrony)" "确保日志时间准确可追溯" "无" "command -v chronyd >/dev/null || systemctl is-active --quiet systemd-timesyncd" "FALSE"
+    add_item "时间同步(Chrony)" "确保日志时间准确可追溯" "无" "chrony_is_active" "FALSE"
     add_item "日志自动轮转(500M)" "防止日志爆满占死磁盘" "减少历史日志保留" "grep -q '^SystemMaxUse=500M' /etc/systemd/journald.conf" "FALSE"
     add_item "Fail2ban SSH 防护" "自动识别日志和 SSH 端口，封禁暴力破解 IP" "误输多次密码也会被封" "fail2ban_is_protected" "TRUE"
 }
@@ -344,9 +406,9 @@ apply_fix() {
         "修正 /etc/shadow") chmod 600 /etc/shadow ;;
         "修正 sshd_config") chmod 600 "$SSHD_CONFIG" ;;
         "修正 authorized_keys") [ -f /root/.ssh/authorized_keys ] && chmod 600 /root/.ssh/authorized_keys ;;
-        "网络内核防欺骗") echo "net.ipv4.conf.all.accept_redirects = 0" > /etc/sysctl.d/99-sec.conf; sysctl --system >/dev/null 2>&1 ;;
-        "开启 SYN Cookie") sysctl -w net.ipv4.tcp_syncookies=1 >/dev/null 2>&1 ;;
-        "记录恶意数据包") sysctl -w net.ipv4.conf.all.log_martians=1 >/dev/null 2>&1 ;;
+        "网络内核防欺骗") sysctl_persist_set net.ipv4.conf.all.accept_redirects 0 ;;
+        "开启 SYN Cookie") sysctl_persist_set net.ipv4.tcp_syncookies 1 ;;
+        "记录恶意数据包") sysctl_persist_set net.ipv4.conf.all.log_martians 1 ;;
         "时间同步(Chrony)") smart_install chrony && { systemctl enable --now chronyd >/dev/null 2>&1 || systemctl enable --now chrony >/dev/null 2>&1; } ;;
         "日志自动轮转(500M)") sed -i '/^SystemMaxUse/d' /etc/systemd/journald.conf; echo "SystemMaxUse=500M" >> /etc/systemd/journald.conf; systemctl restart systemd-journald ;;
         "Fail2ban SSH 防护") install_fail2ban ;;
@@ -380,7 +442,10 @@ while true; do
     echo -e "${I_LIST} 待执行清单: ${GREEN}${SUM_IDS%, }${RESET}"
     [ -n "$MSG" ] && { echo -e "${YELLOW}${I_INFO} $MSG${RESET}"; MSG=""; }
     echo -ne "指令: a=全选 | r=开始修复 | q=返回 | 输入编号 ID 翻转: "
-    read -r ri
+    if ! read -r ri; then
+        trap - EXIT
+        exit 0
+    fi
     case "$ri" in
         q|Q) 
             # [关键修复] 退出前解除 trap，不再暂停，直接返回主菜单

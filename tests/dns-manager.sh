@@ -36,6 +36,38 @@ dns_geo_ipapi() { return 1; }; dns_geo_countryis() { printf CN; }; dns_geo_ipwho
 if detect_dns_region; then fail 'single result accepted'; fi
 echo 'PASS: country parsing and fail-closed majority voting'
 
+# cloud-init presence is harmless unless a managed service and an actual DNS
+# setting are both present. Invalid ownership data remains fail-safe.
+DNS_CLOUD_CONFIG_ROOT="$TMP/cloud"
+DNS_CLOUD_RUNTIME_CONFIG="$TMP/cloud-run/network-config.json"
+DNS_CLOUD_INSTANCE_CONFIG="$TMP/cloud-instance/network-config.json"
+mkdir -p "$DNS_CLOUD_CONFIG_ROOT/cloud.cfg.d"
+: >"$DNS_CLOUD_CONFIG_ROOT/cloud.cfg"
+MOCK_CLOUD_SERVICE=active
+systemctl() {
+    case "$1" in
+        is-active) [ "$MOCK_CLOUD_SERVICE" = active ] ;;
+        is-enabled) [ "$MOCK_CLOUD_SERVICE" = enabled ] ;;
+        *) return 1 ;;
+    esac
+}
+if dns_cloud_init_active; then fail 'active cloud-init without DNS settings blocked DNS'; fi
+printf 'manage_resolv_conf: true\n' >"$DNS_CLOUD_CONFIG_ROOT/cloud.cfg.d/50-dns.cfg"
+MOCK_CLOUD_SERVICE=disabled
+if dns_cloud_init_active; then fail 'disabled cloud-init DNS setting blocked DNS'; fi
+MOCK_CLOUD_SERVICE=enabled
+dns_cloud_init_active || fail 'enabled cloud-init with manage_resolv_conf blocked DNS guard'
+printf 'network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n' >"$DNS_CLOUD_CONFIG_ROOT/cloud.cfg.d/50-dns.cfg"
+dns_cloud_init_active || fail 'cloud-init DHCP network config without static nameservers was missed'
+printf 'manage_resolv_conf: false\nnetwork:\n  ethernets:\n    eth0:\n      nameservers:\n        addresses: [1.1.1.1]\n' >"$DNS_CLOUD_CONFIG_ROOT/cloud.cfg.d/50-dns.cfg"
+dns_cloud_init_active || fail 'explicit cloud-init network DNS setting was missed'
+printf 'manage_resolv_conf: [true]\n' >"$DNS_CLOUD_CONFIG_ROOT/cloud.cfg.d/50-dns.cfg"
+dns_cloud_init_active || fail 'malformed cloud-init ownership config did not fail closed'
+MOCK_CLOUD_SERVICE=disabled
+if dns_cloud_init_active; then fail 'inactive cloud-init service blocked DNS on malformed config'; fi
+unset -f systemctl
+echo 'PASS: cloud-init DNS guard requires a managing service and relevant settings'
+
 # resolved ownership and conflict gates.
 DNS_RESOLVED_RUNTIME_DIR="$TMP/resolve"
 DNS_RESOLV_CONF="$TMP/resolv.conf"
@@ -65,6 +97,21 @@ printf 'DNS=1.1.1.1\n' > "$DNS_RESOLVED_CONF"
 dns_resolved_conflicts() { dns_conflict_in_file "$DNS_RESOLVED_CONF"; }
 if dns_ownership_check; then fail 'existing resolved DNS conflict accepted'; fi
 echo 'PASS: resolved ownership and conflict gates'
+
+# Runtime validation flushes resolved's cache before testing both names.
+QUERY_LOG="$TMP/query-calls"; DNS_QUERY_TIMEOUT=3; MOCK_FLUSH=ok
+timeout() { [ "$1" = "$DNS_QUERY_TIMEOUT" ] || fail 'DNS query timeout was not bounded'; shift; "$@"; }
+resolvectl() {
+    printf '%s\n' "$*" >>"$QUERY_LOG"
+    if [ "$1" = flush-caches ]; then [ "$MOCK_FLUSH" = ok ]; else return 0; fi
+}
+dns_query_ok || fail 'uncached DNS health check failed'
+eq "$(cat "$QUERY_LOG")" $'flush-caches\nquery example.com\nquery debian.org' 'uncached DNS query order'
+: >"$QUERY_LOG"; MOCK_FLUSH=fail
+if dns_query_ok; then fail 'DNS cache flush failure accepted'; fi
+[ "$(wc -l <"$QUERY_LOG")" -eq 1 ] || fail 'queries ran after cache flush failure'
+unset -f timeout
+echo 'PASS: DNS validation clears cache and bounds fresh resolver queries'
 
 # Ordinary DHCP DNS is overridden by global ~.; an existing link root route
 # would tie with it and must block the change.
@@ -116,6 +163,13 @@ printf '# unrelated resolver config\n' > "$DNS_DROPIN"; cp "$DNS_DROPIN" "$TMP/u
 RUNTIME_OK=1
 if apply_dns_region cn; then fail 'unowned drop-in accepted'; fi
 cmp "$TMP/unowned-dropin-before" "$DNS_DROPIN" || fail 'unowned drop-in changed'
+printf '# Managed by Security Toolbox dns-manager.sh\nsymlink target stays intact\n' >"$TMP/dropin-symlink-target"
+cp "$TMP/dropin-symlink-target" "$TMP/dropin-symlink-before"
+rm -f "$DNS_DROPIN"; ln -s "$TMP/dropin-symlink-target" "$DNS_DROPIN"
+if apply_dns_region cn; then fail 'DNS drop-in symlink accepted'; fi
+cmp "$TMP/dropin-symlink-before" "$TMP/dropin-symlink-target" || fail 'DNS drop-in symlink target changed'
+rm -f "$DNS_DROPIN"; ln -s "$TMP/missing-dropin-target" "$DNS_DROPIN"
+if apply_dns_region cn; then fail 'dangling DNS drop-in symlink accepted'; fi
 echo 'PASS: systemd-resolved write, verification, and rollback'
 
 # NetworkManager update, backup, validation, and rollback.

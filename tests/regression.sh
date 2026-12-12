@@ -7,6 +7,30 @@ trap 'rm -rf -- "$TMP"' EXIT
 export USE_EMOJI=0
 fail() { echo "FAIL: $*" >&2; exit 1; }
 assert_eq() { [ "$1" = "$2" ] || fail "${3:-assertion}: expected [$2], got [$1]"; }
+timeout 3 bash -c '
+    source "$1"
+    clear() { :; }
+    ensure_managed_policy_persists() { :; }
+    show_status() { :; }
+    ui_header() { :; }
+    main_menu </dev/null
+' _ "$ROOT/ssh-policy.sh" || fail 'SSH policy menu must exit on EOF'
+echo 'PASS: interactive SSH menu exits cleanly on EOF'
+mkdir -p "$TMP/mock-bin"
+cat >"$TMP/mock-bin/id" <<'EOF_ID'
+#!/usr/bin/env sh
+printf '0\n'
+EOF_ID
+cat >"$TMP/mock-bin/clear" <<'EOF_CLEAR'
+#!/usr/bin/env sh
+exit 0
+EOF_CLEAR
+chmod +x "$TMP/mock-bin/id" "$TMP/mock-bin/clear"
+PATH="$TMP/mock-bin:$PATH" timeout 3 bash "$ROOT/network-acceleration.sh" </dev/null >/dev/null || fail 'network acceleration menu must exit on EOF'
+echo 'PASS: network acceleration menu exits cleanly on EOF'
+source "$ROOT/network-acceleration.sh"
+if declare -F warp_install_go >/dev/null; then fail 'unverified warp-go downloader must not be exposed'; fi
+echo 'PASS: unverified warp-go installer is unavailable'
 
 (
     source "$ROOT/ssh-policy.sh"
@@ -201,10 +225,16 @@ RULES
     source "$ROOT/network-acceleration.sh"
     SEC_GITHUB_ACCEL_DIR="$TMP/mirrors"
     SEC_GITHUB_ACCEL_FILE="$SEC_GITHUB_ACCEL_DIR/github-mirrors"
-    SEC_GITHUB_MIRRORS_DEFAULT=(https://bad.example https://good.example)
-    probe_mirror() { [ "$1" = https://good.example ]; }
+    SEC_GITHUB_MIRRORS_DEFAULT=(https://slow.example https://bad.example https://fast.example)
+    probe_mirror() {
+        case "$1" in
+            https://slow.example) MIRROR_PROBE_SECONDS=0.7; return 0 ;;
+            https://fast.example) MIRROR_PROBE_SECONDS=0.2; return 0 ;;
+            *) return 1 ;;
+        esac
+    }
     auto_pick_mirror >/dev/null
-    assert_eq "$(head -n1 "$SEC_GITHUB_ACCEL_FILE")" https://good.example 'usable mirror first'
+    assert_eq "$(head -n1 "$SEC_GITHUB_ACCEL_FILE")" https://fast.example 'fastest usable mirror first'
     ui_line >/dev/null
     echo 'PASS: mirror selection ordering and UI helper'
 )
@@ -215,20 +245,29 @@ RULES
     SEC_GITHUB_ACCEL_FILE="$TMP/nonexistent-mirror-list"
     cmd_exists() { [ "$1" = wget ]; }
     printf 'old script\n' > ssh-policy.sh
-    wget() { printf '<html>failed</html>\n' > "$5"; return 1; }
+    wget() { local output=; while [ "$#" -gt 0 ]; do if [ "$1" = -O ]; then output=$2; shift 2; else shift; fi; done; printf '<html>failed</html>\n' > "$output"; return 1; }
     if download_script ssh-policy.sh >/dev/null; then fail 'failed download accepted'; fi
     assert_eq "$(cat ssh-policy.sh)" 'old script' 'failed download preserves local copy'
-    wget() { printf '<html>error page</html>\n' > "$5"; }
+    wget() { local output=; while [ "$#" -gt 0 ]; do if [ "$1" = -O ]; then output=$2; shift 2; else shift; fi; done; printf '<html>error page</html>\n' > "$output"; }
     if download_script ssh-policy.sh >/dev/null; then fail 'HTML accepted'; fi
     assert_eq "$(cat ssh-policy.sh)" 'old script' 'HTML preserves local copy'
-    wget() { printf '#!/bin/bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho ok\n' > "$5"; }
+    wget() { local output=; while [ "$#" -gt 0 ]; do if [ "$1" = -O ]; then output=$2; shift 2; else shift; fi; done; printf '#!/bin/bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho ok\n' > "$output"; }
     download_script ssh-policy.sh >/dev/null
     grep -qx 'echo ok' ssh-policy.sh || fail 'valid script not installed'
     SEC_GITHUB_ACCEL_FILE="$TMP/preferred-mirrors"
     printf 'https://preferred.example/https://raw.githubusercontent.com\n' > "$SEC_GITHUB_ACCEL_FILE"
     wget() {
-        printf '%s\n' "$6" > "$TMP/requested-url"
-        printf '#!/bin/bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho ok\n' > "$5"
+        local output= url= arg https_only=0 redirect_limit=0
+        while [ "$#" -gt 0 ]; do
+            arg=$1
+            [ "$arg" = --https-only ] && https_only=1
+            [ "$arg" = --max-redirect=0 ] && redirect_limit=1
+            if [ "$arg" = -O ]; then output=$2; shift 2; continue; fi
+            url=$arg; shift
+        done
+        [ "$https_only" = 1 ] && [ "$redirect_limit" = 1 ] || fail 'wget downloads must reject redirects'
+        printf '%s\n' "$url" > "$TMP/requested-url"
+        printf '#!/bin/bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho ok\n' > "$output"
     }
     download_script ssh-policy.sh >/dev/null
     case "$(cat "$TMP/requested-url")" in https://preferred.example/*) ;; *) fail 'saved mirror ignored';; esac

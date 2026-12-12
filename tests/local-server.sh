@@ -376,6 +376,51 @@ ls_exec() {
         *) fail "unmocked transaction service/network command: $*" ;;
     esac
 }
+
+# Address validation must tolerate DHCP taking longer than the former eight
+# second window, and it must stop at the transaction's shared deadline.
+fixture verify-address-retry
+netplan_fixture
+ls_plan_netplan eth0 dhcp '' '' '' auto "$TMP/verify-dhcp-retry.json"
+(
+    ADDRESS_ROUNDS=0; VERIFY_SLEEPS=0
+    ls_exec() {
+        [ "$1" = ip ] || fail "unexpected address verification command: $*"
+        case "$4" in
+            address)
+                ADDRESS_ROUNDS=$((ADDRESS_ROUNDS+1))
+                if [ "$ADDRESS_ROUNDS" -lt 9 ]; then printf '[]\n'; else
+                    printf '[{"addr_info":[{"family":"inet","local":"192.168.50.20","prefixlen":24,"scope":"global"}]}]\n'
+                fi ;;
+            route)
+                if [ "$ADDRESS_ROUNDS" -lt 9 ]; then printf '[]\n'; else
+                    printf '[{"dst":"default","gateway":"192.168.50.254"}]\n'
+                fi ;;
+            *) fail "unexpected mocked ip subcommand: $*" ;;
+        esac
+    }
+    sleep() { VERIFY_SLEEPS=$((VERIFY_SLEEPS+1)); SECONDS=$((SECONDS+1)); }
+    LS_COMMAND_DEADLINE=$((SECONDS+30))
+    ls_verify_plan_original "$TMP/verify-dhcp-retry.json" || fail 'slow DHCP address verification rolled back early'
+    [ "$ADDRESS_ROUNDS" -eq 9 ] || fail 'verification did not wait for the ninth address check'
+    [ "$VERIFY_SLEEPS" -eq 8 ] || fail 'verification retry interval changed unexpectedly'
+)
+(
+    ADDRESS_ROUNDS=0; VERIFY_SLEEPS=0
+    ls_exec() {
+        if [ "$4" = address ]; then
+            ADDRESS_ROUNDS=$((ADDRESS_ROUNDS+1)); printf '[]\n'
+        else
+            SECONDS=$LS_COMMAND_DEADLINE; printf '[]\n'
+        fi
+    }
+    sleep() { VERIFY_SLEEPS=$((VERIFY_SLEEPS+1)); SECONDS=$((SECONDS+1)); }
+    LS_COMMAND_DEADLINE=$((SECONDS+10))
+    if ls_verify_plan_original "$TMP/verify-dhcp-retry.json" >/dev/null 2>&1; then fail 'expired address verification accepted'; fi
+    [ "$VERIFY_SLEEPS" -eq 0 ] && [ "$ADDRESS_ROUNDS" -eq 1 ] || fail 'address verification exceeded its shared transaction deadline'
+)
+echo 'PASS: delayed address acquisition and transaction-bounded verification retries'
+
 transaction_fixture() {
     fixture "txn-$1"
     netplan_fixture

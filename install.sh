@@ -6,7 +6,9 @@
 
 export LC_ALL=C
 # 子脚本与下载目标始终相对于主控台，而不是调用者的当前目录。
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+SCRIPT_FILE=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+SCRIPT_DIR=$(cd -- "$(dirname -- "$SCRIPT_FILE")" && pwd) || exit 1
+SCRIPT_FILE="$SCRIPT_DIR/$(basename -- "$SCRIPT_FILE")"
 cd -- "$SCRIPT_DIR" || exit 1
 
 # --- [手动修正位] 如果标题或状态依然显示方块乱码，请将 0 改为 1 ---
@@ -442,7 +444,7 @@ show_dashboard() {
 download_script() {
     local name="$1"
     case "$name" in
-        system-hardening.sh|ssh-policy.sh|ping-control.sh|network-acceleration.sh|miscellaneous.sh|dns-manager.sh|local-server.sh|lib/docker.sh|lib/swap.sh|lib/certificate.sh|lib/platform.sh|lib/apt.sh|lib/bbr.sh|lib/fail2ban.sh|lib/apt-rewrite.awk|platforms/debian.sh|platforms/ubuntu.sh|platforms/rhel.sh) ;;
+        install.sh|system-hardening.sh|ssh-policy.sh|ping-control.sh|network-acceleration.sh|miscellaneous.sh|dns-manager.sh|local-server.sh|lib/docker.sh|lib/swap.sh|lib/certificate.sh|lib/platform.sh|lib/apt.sh|lib/bbr.sh|lib/fail2ban.sh|lib/apt-rewrite.awk|platforms/debian.sh|platforms/ubuntu.sh|platforms/rhel.sh) ;;
         *) ui_fail "无效组件路径: $name"; return 1 ;;
     esac
     local url="${GITHUB_BASE}/${name}" mirror
@@ -470,9 +472,9 @@ download_script() {
     tmp=$(mktemp "$(dirname "$name")/.$(basename "$name").XXXXXX") || return 1
     echo -ne "${CYAN}${I_DL} 正在获取 ${name}... ${RESET}"
     if cmd_exists wget; then
-        wget -q --timeout=15 --tries=2 -O "$tmp" "$url" && ok=1
+        wget -q --https-only --max-redirect=0 --timeout=15 --tries=2 -O "$tmp" "$url" && ok=1
     elif cmd_exists curl; then
-        curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp" "$url" && ok=1
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 -o "$tmp" "$url" && ok=1
     fi
     # 下载失败/HTML 错误页不能覆盖已有可用脚本；标记和语法检查不是签名验证。
     if [ "$ok" -eq 1 ] && [ -s "$tmp" ] &&
@@ -525,9 +527,9 @@ check_update() {
     local remote_ver="" tmp
     tmp=$(mktemp 2>/dev/null) || return 1
     if cmd_exists curl; then
-        curl -fsSL --connect-timeout 3 --max-time 8 -o "$tmp" "$SEC_TOOLBOX_VERSION_URL" >/dev/null 2>&1
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 8 -o "$tmp" "$SEC_TOOLBOX_VERSION_URL" >/dev/null 2>&1
     elif cmd_exists wget; then
-        wget -q -O "$tmp" --timeout=5 --tries=1 "$SEC_TOOLBOX_VERSION_URL" >/dev/null 2>&1
+        wget -q --https-only --max-redirect=0 -O "$tmp" --timeout=5 --tries=1 "$SEC_TOOLBOX_VERSION_URL" >/dev/null 2>&1
     fi
     if [ -s "$tmp" ]; then
         remote_ver=$(grep -E '^# SEC_TOOLBOX_VERSION=' "$tmp" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')
@@ -595,6 +597,7 @@ menu_download() {
         echo " [5] 下载 miscellaneous.sh (杂项：Docker / Swap / 证书 - 按需)"
         echo " [6] 下载 dns-manager.sh (多源判定并配置 DNS - 按需)"
         echo " [7] 下载 local-server.sh (本地服务器：网络 / 硬件 / 服务 / 日志 - 按需)"
+        echo " [8] 更新 install.sh (主控台)"
         echo " [a] 一键更新所有脚本 (All)"
         echo " [q] 返回主菜单"
         ui_line
@@ -609,8 +612,10 @@ menu_download() {
             5) download_module "miscellaneous.sh"; sleep 1 ;;
             6) download_script "dns-manager.sh"; sleep 1 ;;
             7) download_module "local-server.sh"; sleep 1 ;;
+            8) download_script "install.sh"; sleep 1 ;;
             a|A) local failed=0
                 for s in system-hardening.sh ssh-policy.sh ping-control.sh network-acceleration.sh miscellaneous.sh dns-manager.sh local-server.sh; do download_module "$s" || failed=1; done
+                download_script install.sh || failed=1
                 if [ "$failed" -eq 0 ]; then ui_ok "同步完成。"; else ui_fail "部分脚本下载失败，已保留原文件。"; fi
                 sleep 1; return ;;
             q|Q) return ;;
@@ -622,14 +627,14 @@ menu_download() {
 cleanup_scripts() {
     echo ""
     echo -e "${YELLOW}${I_WARN} 即将通过特征码扫描并清理本工具箱的所有子脚本...${RESET}"
-    local current_script
-    current_script=$(basename "$0")
+    local current_script="$SCRIPT_FILE" candidate
     local files=()
     local f
 
     for f in *.sh lib/*.sh lib/*.awk platforms/*.sh; do
         [ -e "$f" ] || continue
-        [ "$f" = "$current_script" ] && continue
+        candidate=$(readlink -f -- "$SCRIPT_DIR/$f") || continue
+        [ "$candidate" = "$current_script" ] && continue
         grep -q "$TAG_MARKER" "$f" 2>/dev/null && files+=("$f")
     done
 

@@ -630,7 +630,9 @@ main_menu() {
         ui_header
         echo -ne "${CYAN}请选择操作: ${RESET}"
         local choice
-        read -r choice
+        if ! IFS= read -r choice; then
+            return 0
+        fi
         case "$choice" in
             1) key_setup_flow ;;
             2) configure_ssh_port ;;
@@ -643,7 +645,7 @@ main_menu() {
             *) ui_warn "无效选择。" ;;
         esac
         echo -ne "\n${YELLOW}${I_INFO} 按任意键继续...${RESET}"
-        read -n 1 -s -r
+        read -n 1 -s -r || return 0
     done
 }
 

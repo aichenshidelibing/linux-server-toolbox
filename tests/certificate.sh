@@ -29,7 +29,8 @@ certificate_acme_args
 eq "${CERT_ACME_ARGS[*]}" "--home $CERT_ACME_HOME --config-home $CERT_ACME_HOME --server letsencrypt" 'explicit Let’s Encrypt CA selection'
 CERT_CA=litessl CERT_EAB_KID=test-kid CERT_EAB_HMAC=test-secret
 certificate_acme_args
-eq "${CERT_ACME_ARGS[*]}" "--home $CERT_ACME_HOME --config-home $CERT_ACME_HOME --server $CERT_LITESSL_DIRECTORY --eab-kid test-kid --eab-hmac-key test-secret" 'LiteSSL EAB arguments'
+eq "${CERT_ACME_ARGS[*]}" "--home $CERT_ACME_HOME --config-home $CERT_ACME_HOME --server $CERT_LITESSL_DIRECTORY" 'LiteSSL base arguments'
+eq "${CERT_ACME_REG_ARGS[*]}" '--eab-kid test-kid --eab-hmac-key test-secret' 'LiteSSL registration EAB arguments'
 certificate_valid_secret 'abc123+/=' || fail 'valid EAB secret rejected'
 if certificate_valid_secret 'secret with spaces'; then fail 'whitespace EAB secret accepted'; fi
 echo 'PASS: CA selection and LiteSSL EAB validation'
@@ -117,6 +118,49 @@ ACME
     [ "$(stat -c %a "$CERT_ROOT/example.com")" = 700 ] || fail 'certificate directory mode is not 700'
 )
 echo 'PASS: mocked issuance creates private key and certificate files with safe permissions'
+
+(
+    id() { printf '0\n'; }
+    certificate_require_commands() { :; }
+    certificate_preflight() { :; }
+    certificate_install_acme() { :; }
+    CERT_CA=litessl CERT_EAB_KID=test-kid CERT_EAB_HMAC=test-secret
+    CERT_ROOT="$TMP/litessl-certs"
+    CERT_ACME_HOME="$TMP/litessl-acme"
+    CERT_LOCK="$TMP/litessl-lock/certificate.lock"
+    mkdir -p "$CERT_ACME_HOME"
+    cat > "$CERT_ACME_HOME/acme.sh" <<'ACME'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$ACME_CALLS"
+case " $* " in
+    *' --register-account '*)
+        [[ " $* " == *' --eab-kid test-kid '* && " $* " == *' --eab-hmac-key test-secret '* ]] || exit 21
+        ;;
+    *' --issue '*)
+        [[ " $* " != *' test-secret '* ]] || exit 22
+        ;;
+esac
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --key-file) printf 'private-key' > "$2"; shift 2 ;;
+        --fullchain-file) printf 'full-chain' > "$2"; shift 2 ;;
+        --cert-file) printf 'certificate' > "$2"; shift 2 ;;
+        --ca-file) printf 'issuer-chain' > "$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+ACME
+    chmod 700 "$CERT_ACME_HOME/acme.sh"
+    export ACME_CALLS="$TMP/litessl-acme.calls"
+    certificate_issue <<< $'example.com\n2\ntest-kid\ntest-secret\nn' >/dev/null
+    [ "$(wc -l < "$ACME_CALLS")" -eq 3 ] || fail 'LiteSSL must register once, then issue and install'
+    sed -n '1p' "$ACME_CALLS" | grep -q -- '--register-account' || fail 'LiteSSL registration was not the first ACME call'
+    sed -n '2p' "$ACME_CALLS" | grep -q -- '--issue' || fail 'LiteSSL issue command missing'
+    sed -n '2p' "$ACME_CALLS" | grep -q 'test-secret' && fail 'EAB secret remained on the issue command line'
+    sed -n '3p' "$ACME_CALLS" | grep -q 'test-secret' && fail 'EAB secret remained on the install command line'
+    [ -s "$CERT_ROOT/example.com/fullchain.pem" ] || fail 'LiteSSL full chain was not installed'
+)
+echo 'PASS: LiteSSL registers EAB once and omits secrets from issue/install calls'
 
 (
     id() { printf '0\n'; }

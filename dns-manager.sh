@@ -9,6 +9,8 @@ DNS_RESOLVED_CONF="${DNS_RESOLVED_CONF:-/etc/systemd/resolved.conf}"
 DNS_RESOLVED_CONF_DIR="${DNS_RESOLVED_CONF_DIR:-/etc/systemd/resolved.conf.d}"
 DNS_RESOLV_CONF="${DNS_RESOLV_CONF:-/etc/resolv.conf}"
 DNS_CLOUD_CONFIG_ROOT="${DNS_CLOUD_CONFIG_ROOT:-/etc/cloud}"
+DNS_CLOUD_RUNTIME_CONFIG="${DNS_CLOUD_RUNTIME_CONFIG:-/run/cloud-init/network-config.json}"
+DNS_CLOUD_INSTANCE_CONFIG="${DNS_CLOUD_INSTANCE_CONFIG:-/var/lib/cloud/instance/network-config.json}"
 DNS_NM_CONFIG_ROOT="${DNS_NM_CONFIG_ROOT:-/etc/NetworkManager}"
 DNS_RESOLVED_RUNTIME_DIR="${DNS_RESOLVED_RUNTIME_DIR:-/run/systemd/resolve}"
 DNS_GEO_TIMEOUT="${DNS_GEO_TIMEOUT:-5}"
@@ -32,7 +34,7 @@ dns_geo_ipapi() {
         body=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout "$DNS_GEO_TIMEOUT" --max-time "$DNS_GEO_TIMEOUT" \
             https://ipapi.co/country/ 2>/dev/null) || return 1
     elif command -v wget >/dev/null 2>&1; then
-        body=$(wget --https-only -qO- --timeout="$DNS_GEO_TIMEOUT" --tries=1 https://ipapi.co/country/ 2>/dev/null) || return 1
+        body=$(wget --https-only --max-redirect=0 -qO- --timeout="$DNS_GEO_TIMEOUT" --tries=1 https://ipapi.co/country/ 2>/dev/null) || return 1
     else
         return 1
     fi
@@ -45,7 +47,7 @@ dns_geo_countryis() {
         body=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout "$DNS_GEO_TIMEOUT" --max-time "$DNS_GEO_TIMEOUT" \
             https://api.country.is/ 2>/dev/null) || return 1
     elif command -v wget >/dev/null 2>&1; then
-        body=$(wget --https-only -qO- --timeout="$DNS_GEO_TIMEOUT" --tries=1 https://api.country.is/ 2>/dev/null) || return 1
+        body=$(wget --https-only --max-redirect=0 -qO- --timeout="$DNS_GEO_TIMEOUT" --tries=1 https://api.country.is/ 2>/dev/null) || return 1
     else
         return 1
     fi
@@ -60,7 +62,7 @@ dns_geo_ipwho() {
         body=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout "$DNS_GEO_TIMEOUT" --max-time "$DNS_GEO_TIMEOUT" \
             https://ipwho.is/ 2>/dev/null) || return 1
     elif command -v wget >/dev/null 2>&1; then
-        body=$(wget --https-only -qO- --timeout="$DNS_GEO_TIMEOUT" --tries=1 https://ipwho.is/ 2>/dev/null) || return 1
+        body=$(wget --https-only --max-redirect=0 -qO- --timeout="$DNS_GEO_TIMEOUT" --tries=1 https://ipwho.is/ 2>/dev/null) || return 1
     else
         return 1
     fi
@@ -146,11 +148,59 @@ dns_resolv_conf_owned() {
 }
 
 dns_cloud_init_active() {
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cloud-init 2>/dev/null; then
-        return 0
-    fi
-    grep -RqsE '^[[:space:]]*manage_resolv_conf:[[:space:]]*true([[:space:]]*)$' \
-        "$DNS_CLOUD_CONFIG_ROOT/cloud.cfg" "$DNS_CLOUD_CONFIG_ROOT/cloud.cfg.d" 2>/dev/null
+    command -v systemctl >/dev/null 2>&1 || return 1
+    local unit service_manages=0 status
+    for unit in cloud-init-local.service cloud-init.service cloud-config.service cloud-final.service; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null ||
+           systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+            service_manages=1
+            break
+        fi
+    done
+    [ "$service_manages" -eq 1 ] || return 1
+    status=$(/usr/bin/python3 - "$DNS_CLOUD_CONFIG_ROOT" "$DNS_CLOUD_RUNTIME_CONFIG" "$DNS_CLOUD_INSTANCE_CONFIG" <<'PY'
+import glob, json, os, sys
+root, runtime, instance = sys.argv[1:]
+try:
+    import yaml
+    if os.path.islink(root) or (os.path.lexists(root) and not os.path.isdir(root)): raise ValueError()
+    files=[]
+    base=os.path.join(root,'cloud.cfg')
+    if os.path.lexists(base): files.append(base)
+    drop=os.path.join(root,'cloud.cfg.d')
+    if os.path.islink(drop) or (os.path.lexists(drop) and not os.path.isdir(drop)): raise ValueError()
+    files.extend(sorted(glob.glob(os.path.join(drop,'*.cfg'))))
+    class UniqueLoader(yaml.SafeLoader): pass
+    def mapping(loader,node,deep=False):
+        result={}
+        for k,v in node.value:
+            key=loader.construct_object(k,deep=deep)
+            if key in result: raise ValueError()
+            result[key]=loader.construct_object(v,deep=deep)
+        return result
+    UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,mapping)
+    managed=False
+    for path in files:
+        if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path)>1024*1024: raise ValueError()
+        with open(path,encoding='utf-8') as stream: data=yaml.load(stream,Loader=UniqueLoader)
+        if data is None: continue
+        if not isinstance(data,dict): raise ValueError()
+        if 'manage_resolv_conf' in data:
+            if type(data['manage_resolv_conf']) is not bool: raise ValueError()
+            managed=managed or data['manage_resolv_conf']
+        network=data.get('network')
+        if network not in (None,{}) and network != {'config':'disabled'}: managed=True
+    for path in (runtime,instance):
+        if not os.path.lexists(path): continue
+        if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path)>1024*1024: raise ValueError()
+        with open(path,encoding='utf-8') as stream: data=json.load(stream)
+        if data not in (None,{}) and data != {'config':'disabled'}: managed=True
+    print('managed' if managed else 'unmanaged')
+except Exception:
+    print('unknown')
+PY
+    ) || return 0
+    [ "$status" = managed ] || [ "$status" = unknown ]
 }
 
 # Return one active non-loopback connection UUID. UUIDs are used instead of
@@ -308,7 +358,10 @@ dns_reload() {
 }
 
 dns_query_ok() {
-    timeout "$DNS_QUERY_TIMEOUT" resolvectl query example.com >/dev/null 2>&1 &&
+    # A successful cached answer can hide a broken upstream path. Clear the
+    # local resolved cache first, with a bound on every resolver operation.
+    timeout "$DNS_QUERY_TIMEOUT" resolvectl flush-caches >/dev/null 2>&1 &&
+        timeout "$DNS_QUERY_TIMEOUT" resolvectl query example.com >/dev/null 2>&1 &&
         timeout "$DNS_QUERY_TIMEOUT" resolvectl query debian.org >/dev/null 2>&1
 }
 
@@ -343,6 +396,10 @@ apply_dns_region() {
     if dns_nm_active_connection; then
         apply_dns_region_nm "$region"
         return $?
+    fi
+    if [ -L "$DNS_DROPIN" ]; then
+        ui_fail 'DNS drop-in 是符号链接，拒绝覆盖。'
+        return 1
     fi
     if [ -e "$DNS_DROPIN" ]; then
         [ -f "$DNS_DROPIN" ] || { ui_fail 'DNS drop-in 不是普通文件，拒绝覆盖。'; return 1; }

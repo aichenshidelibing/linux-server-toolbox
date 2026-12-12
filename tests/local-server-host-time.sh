@@ -10,8 +10,12 @@ eq() { [ "$1" = "$2" ] || fail "$3: [$1] != [$2]"; }
 hostnamectl() { fail 'hostnamectl bypassed ls_exec'; }
 timedatectl() { fail 'timedatectl bypassed ls_exec'; }
 systemctl() { fail 'systemctl bypassed ls_exec'; }
+MOCK_CLOUD_SERVICE=disabled
 fixture() {
     LS_ETC_ROOT="$TMP/$1/etc" LS_STATE_ROOT="$TMP/$1/state"
+    LS_CLOUD_CONFIG_ROOT="$LS_ETC_ROOT/cloud"
+    LS_CLOUD_RUNTIME_CONFIG="$TMP/$1/run/network-config.json"
+    LS_CLOUD_INSTANCE_CONFIG="$TMP/$1/instance/network-config.json"
     FLAGS="$TMP/$1/flags" CALLS="$TMP/$1/calls" MOCK_STATE="$TMP/$1/runtime.json"
     mkdir -p "$LS_ETC_ROOT" "$LS_STATE_ROOT" "$FLAGS"; chmod 700 "$LS_STATE_ROOT"
     : >"$CALLS"
@@ -99,6 +103,12 @@ ls_exec() {
                 status) printf 'Mock clock status\n';;
                 *) fail "unexpected timedate command: $*";;
             esac;;
+        systemctl)
+            case "$2" in
+                is-active) [ "$MOCK_CLOUD_SERVICE" = active ];;
+                is-enabled) [ "$MOCK_CLOUD_SERVICE" = enabled ];;
+                *) fail "unexpected systemctl command: $*";;
+            esac;;
         *) fail "unmocked system command: $*";;
     esac
 }
@@ -161,8 +171,28 @@ for stage in not-admin locked backup; do
     eq "$(state_get static)" nas-old "$stage did not alter hostname"
 done
 fixture cloud
-mkdir -p "$LS_ETC_ROOT/cloud"; : >"$LS_ETC_ROOT/cloud/cloud.cfg"
+mkdir -p "$LS_ETC_ROOT/cloud"; : >"$LS_ETC_ROOT/cloud/cloud.cfg"; MOCK_CLOUD_SERVICE=enabled
 if ls_set_hostname nas-new.home <<<'HOSTNAME' >/dev/null 2>&1; then fail 'cloud-owned hostname accepted'; fi
+fixture cloud-inert
+mkdir -p "$LS_ETC_ROOT/cloud"; : >"$LS_ETC_ROOT/cloud/cloud.cfg"; MOCK_CLOUD_SERVICE=disabled
+ls_set_hostname nas-new.home <<<'HOSTNAME' >/dev/null 2>&1 || fail 'inert cloud-init config blocked hostname update'
+fixture cloud-preserved-hostname
+mkdir -p "$LS_ETC_ROOT/cloud"; printf 'preserve_hostname: true\n' >"$LS_ETC_ROOT/cloud/cloud.cfg"; MOCK_CLOUD_SERVICE=enabled
+ls_set_hostname nas-new.home <<<'HOSTNAME' >/dev/null 2>&1 || fail 'preserve_hostname: true incorrectly blocked hostname update'
+fixture cloud-network-owned
+mkdir -p "$LS_ETC_ROOT/cloud"; printf 'network:\n  version: 2\n' >"$LS_ETC_ROOT/cloud/cloud.cfg"; MOCK_CLOUD_SERVICE=enabled
+ls_cloud_init_network_owned || fail 'active cloud-init network configuration was missed'
+fixture cloud-network-disabled
+mkdir -p "$LS_ETC_ROOT/cloud"; printf 'network:\n  config: disabled\n' >"$LS_ETC_ROOT/cloud/cloud.cfg"; MOCK_CLOUD_SERVICE=enabled
+if ls_cloud_init_network_owned; then fail 'network: config: disabled was treated as owned'; fi
+fixture cloud-network-inert
+mkdir -p "$LS_ETC_ROOT/cloud"; printf 'network:\n  version: 2\n' >"$LS_ETC_ROOT/cloud/cloud.cfg"; MOCK_CLOUD_SERVICE=disabled
+if ls_cloud_init_network_owned; then fail 'inactive cloud-init network config was treated as owned'; fi
+fixture cloud-network-runtime
+mkdir -p "$LS_ETC_ROOT/cloud" "$(dirname -- "$LS_CLOUD_RUNTIME_CONFIG")"
+: >"$LS_ETC_ROOT/cloud/cloud.cfg"; printf '{"version": 2, "ethernets": {}}\n' >"$LS_CLOUD_RUNTIME_CONFIG"; MOCK_CLOUD_SERVICE=active
+ls_cloud_init_network_owned || fail 'runtime cloud-init network configuration was missed'
+MOCK_CLOUD_SERVICE=disabled
 fixture hosts-symlink
 mv "$LS_ETC_ROOT/hosts" "$LS_ETC_ROOT/hosts.real"; ln -s hosts.real "$LS_ETC_ROOT/hosts"
 if ls_set_hostname nas-new.home <<<'HOSTNAME' >/dev/null 2>&1; then fail 'symlink hosts accepted'; fi
@@ -191,7 +221,7 @@ ls_set_hostname nas-new.home <<<'CANCEL' >/dev/null 2>&1
 ls_set_hostname nas-new.home </dev/null >/dev/null 2>&1
 eq "$(state_get static)" nas-old 'cancellation/EOF leave hostname unchanged'
 if grep -q 'BACKUP' "$CALLS"; then fail 'cancelled hostname operation made backup'; fi
-echo 'PASS: admin/lock/backup/cloud/symlink/hosts conflict guards and cancellation/EOF'
+echo 'PASS: admin/lock/backup/cloud-init ownership/symlink/hosts conflict guards and cancellation/EOF'
 
 fixture timezone
 ls_set_timezone Asia/Shanghai <<<'TIMEZONE' >/dev/null 2>&1

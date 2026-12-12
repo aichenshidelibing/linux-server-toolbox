@@ -58,30 +58,45 @@ show_mirrors() {
 
 probe_mirror() {
     # 测试实际 raw 文件，而非通常返回 400/404 的 raw 服务根路径。
-    local m="${1%/}/git/git/master/README.md" code=0
+    local m="${1%/}/git/git/master/README.md" code=0 start end start_seconds elapsed
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 3 --max-time 8 -o /dev/null "$m" >/dev/null 2>&1 || code=$?
+        elapsed=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 8 \
+            -o /dev/null -w '%{time_total}' "$m" 2>/dev/null) || code=$?
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --spider --timeout=5 --tries=1 "$m" >/dev/null 2>&1 || code=$?
+        start=$(date +%s%N 2>/dev/null)
+        start_seconds=$SECONDS
+        wget -q --https-only --max-redirect=0 --spider --timeout=5 --tries=1 "$m" >/dev/null 2>&1 || code=$?
+        end=$(date +%s%N 2>/dev/null)
+        if [[ "$start" =~ ^[0-9]{16,}$ && "$end" =~ ^[0-9]{16,}$ ]]; then
+            elapsed=$(awk -v start="$start" -v end="$end" 'BEGIN { printf "%.3f", (end-start)/1000000000 }')
+        else
+            # Fall back for non-GNU date implementations.
+            elapsed=$((SECONDS-start_seconds))
+        fi
     else
         return 1
     fi
-    [ "$code" = 0 ] && return 0
-    return 1
+    [ "$code" = 0 ] || return 1
+    [[ "${elapsed:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    MIRROR_PROBE_SECONDS=$elapsed
+    return 0
 }
 
 auto_pick_mirror() {
-    ui_info "正在对候选镜像进行连通性测试..."
-    local best="" m
+    ui_info "正在测速全部候选镜像..."
+    local best="" m best_time ranking
+    ranking=$(mktemp) || return 1
     for m in "${SEC_GITHUB_MIRRORS_DEFAULT[@]}"; do
         if probe_mirror "$m"; then
-            best="$m"
-            ui_ok "可用: $m"
-            break
+            printf '%s %s\n' "$MIRROR_PROBE_SECONDS" "$m" >> "$ranking"
+            ui_ok "可用: $m (${MIRROR_PROBE_SECONDS}s)"
         else
             ui_warn "不可用: $m"
         fi
     done
+    best=$(sort -n "$ranking" | awk 'NR==1 { sub(/^[^ ]+[[:space:]]+/, ""); print }')
+    best_time=$(sort -n "$ranking" | awk 'NR==1 { print $1 }')
+    rm -f -- "$ranking"
     if [ -n "$best" ]; then
         local -a ordered=("$best")
         for m in "${SEC_GITHUB_MIRRORS_DEFAULT[@]}"; do
@@ -89,7 +104,7 @@ auto_pick_mirror() {
         done
         SEC_GITHUB_MIRRORS_DEFAULT=("${ordered[@]}")
         write_mirror_list || return 1
-        ui_ok "已写入加速源列表 (${SEC_GITHUB_ACCEL_FILE})。"
+        ui_ok "最快候选约 ${best_time}s，已写入加速源列表 (${SEC_GITHUB_ACCEL_FILE})。"
         return 0
     fi
     ui_fail "所有候选镜像均不可用，请检查网络或稍后重试。"
@@ -132,9 +147,9 @@ warp_install_official() (
     tmp=$(mktemp -d) || return 1
     trap 'rm -rf -- "$tmp"' EXIT
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 5 --max-time 30 -o "$tmp/pubkey" https://pkg.cloudflareclient.com/pubkey.gpg || return 1
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 30 -o "$tmp/pubkey" https://pkg.cloudflareclient.com/pubkey.gpg || return 1
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --timeout=10 --tries=1 -O "$tmp/pubkey" https://pkg.cloudflareclient.com/pubkey.gpg || return 1
+        wget -q --https-only --max-redirect=0 --timeout=10 --tries=1 -O "$tmp/pubkey" https://pkg.cloudflareclient.com/pubkey.gpg || return 1
     else
         ui_fail "需要 curl 或 wget 下载 Cloudflare 签名密钥。"
         return 1
@@ -151,42 +166,18 @@ warp_install_official() (
     detect_warp
 )
 
-warp_install_go() {
-    local arch url
-    arch=$(uname -m)
-    case "$arch" in
-        x86_64|amd64) arch="amd64" ;;
-        aarch64|arm64) arch="arm64" ;;
-        *) ui_fail "不支持的架构: $arch"; return 1 ;;
-    esac
-    url="https://github.com/bepass-org/warp-go/releases/latest/download/warp-go-linux-${arch}"
-    ui_info "正在下载 warp-go (${arch})..."
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 4 --max-time 60 -o /usr/local/bin/warp-go "$url" || { ui_fail "下载失败。"; return 1; }
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -O /usr/local/bin/warp-go "$url" || { ui_fail "下载失败。"; return 1; }
-    else
-        ui_fail "需要 curl 或 wget。"
-        return 1
-    fi
-    chmod +x /usr/local/bin/warp-go
-    detect_warp
-}
-
 warp_install() {
     if detect_warp; then
         ui_ok "已检测到 WARP 客户端: $WARP_BIN"
         return 0
     fi
     echo "选择 WARP 客户端:"
-    echo "  [1] 官方 cloudflare-warp (推荐，需要注册/登录)"
-    echo "  [2] warp-go (免注册、命令行流量代理)"
-    echo "  [3] 跳过安装"
-    read -r wchoice
+    echo "  [1] 官方 cloudflare-warp (需要注册/登录)"
+    echo "  [2] 跳过安装"
+    read -r wchoice || return 1
     case "$wchoice" in
         1) warp_install_official ;;
-        2) warp_install_go ;;
-        3) ui_warn "已跳过 WARP 安装。"; return 1 ;;
+        2) ui_warn "已跳过 WARP 安装。"; return 1 ;;
         *) ui_warn "无效选择，已跳过。"; return 1 ;;
     esac
 }
@@ -213,12 +204,15 @@ while true; do
     echo " [2] 自动测速并写入加速源"
     echo " [3] 追加自定义加速源"
     echo " [4] 查看当前加速源"
-    echo " [5] 安装 WARP 客户端 (官方 / warp-go 二选一)"
+    echo " [5] 安装 WARP 官方客户端"
     echo " [6] 查看 WARP 状态"
     ui_line
     echo " [q] 返回主菜单"
     ui_line
-    read -r v5_choice
+    if ! IFS= read -r v5_choice; then
+        clear 2>/dev/null || true
+        exit 0
+    fi
     case "$v5_choice" in
         1) write_mirror_list && ui_ok "已写入默认加速源列表 (${SEC_GITHUB_ACCEL_FILE})。"; sleep 1 ;;
         2) auto_pick_mirror; sleep 1 ;;

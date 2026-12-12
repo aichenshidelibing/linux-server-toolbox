@@ -73,11 +73,11 @@ certificate_local_ips() {
 certificate_public_ips() {
     local endpoint value
     for endpoint in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
-        value=$(curl --noproxy '*' -4fsSL --connect-timeout 3 --max-time 8 "$endpoint" 2>/dev/null | tr -d '[:space:]' || true)
+        value=$(curl --noproxy '*' -4fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 8 "$endpoint" 2>/dev/null | tr -d '[:space:]' || true)
         [[ "$value" =~ ^[0-9.]+$ ]] && printf '%s\n' "$value"
     done
     for endpoint in https://api64.ipify.org https://ifconfig.me/ip; do
-        value=$(curl --noproxy '*' -6fsSL --connect-timeout 3 --max-time 8 "$endpoint" 2>/dev/null | tr -d '[:space:]' || true)
+        value=$(curl --noproxy '*' -6fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 8 "$endpoint" 2>/dev/null | tr -d '[:space:]' || true)
         [[ "$value" == *:* ]] && printf '%s\n' "$value"
     done
 }
@@ -162,9 +162,13 @@ certificate_install_acme() {
 
 certificate_acme_args() {
     CERT_ACME_ARGS=(--home "$CERT_ACME_HOME" --config-home "$CERT_ACME_HOME")
+    CERT_ACME_REG_ARGS=()
     case "$CERT_CA" in
         letsencrypt) CERT_ACME_ARGS+=(--server letsencrypt);;
-        litessl) CERT_ACME_ARGS+=(--server "$CERT_LITESSL_DIRECTORY" --eab-kid "$CERT_EAB_KID" --eab-hmac-key "$CERT_EAB_HMAC");;
+        litessl)
+            CERT_ACME_ARGS+=(--server "$CERT_LITESSL_DIRECTORY")
+            CERT_ACME_REG_ARGS+=(--eab-kid "$CERT_EAB_KID" --eab-hmac-key "$CERT_EAB_HMAC")
+            ;;
         *) return 1;;
     esac
 }
@@ -265,6 +269,16 @@ certificate_issue() (
     certificate_install_acme || return 1
     certificate_acme_args || return 1
     ui_info '开始通过 standalone HTTP-01 申请；请确保云防火墙和 NAT 已放行 TCP 80。'
+    if [ "$CERT_CA" = litessl ]; then
+        # Register EAB once. acme.sh stores the account binding in its private
+        # config home, so issue/install/renew commands no longer carry the key.
+        "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" "${CERT_ACME_REG_ARGS[@]}" --register-account || {
+            unset CERT_EAB_KID CERT_EAB_HMAC CERT_ACME_REG_ARGS
+            ui_fail 'LiteSSL 账户注册失败。'
+            return 1
+        }
+        unset CERT_EAB_KID CERT_EAB_HMAC CERT_ACME_REG_ARGS
+    fi
     "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" --issue --standalone -d "$domain" || { ui_fail '证书申请失败；未创建目标证书目录。'; return 1; }
     mkdir -p -m 0755 -- "$CERT_ROOT" || return 1
     mkdir -m 700 "$cert_dir" || return 1

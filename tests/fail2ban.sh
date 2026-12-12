@@ -12,6 +12,7 @@ source "$ROOT/lib/fail2ban.sh"
 fixture() {
     F2B_CONFIG_DIR="$TMP/$1/config" F2B_BACKUP_ROOT="$TMP/$1/backups" F2B_LOCK_FILE="$TMP/$1/run/fail2ban.lock"
     F2B_AUTH_LOG="$TMP/$1/auth.log" F2B_SECURE_LOG="$TMP/$1/secure" F2B_PYTHON=mock_python
+    F2B_ACTION=nftables-multiport
     ACTIVE="$TMP/$1/active" ENABLED="$TMP/$1/enabled" CALLS="$TMP/$1/calls"
     MANAGED="$F2B_CONFIG_DIR/jail.d/$F2B_MANAGED_NAME"
     mkdir -p "$F2B_CONFIG_DIR/jail.d" "$F2B_CONFIG_DIR/action.d"
@@ -96,9 +97,14 @@ echo 'PASS: effective SSH ports, socket activation, duplicate and invalid listen
 fixture backends
 fail2ban_select_backend
 eq "$F2B_BACKEND:$F2B_LOGPATH" systemd: 'journal without auth.log'
+systemd_config=$(fail2ban_render_config 22)
+if grep -q '^logpath[[:space:]]*=' <<< "$systemd_config"; then fail 'systemd backend must not emit logpath'; fi
+grep -q '^journalmatch = ' <<< "$systemd_config" || fail 'systemd backend must select journal entries'
 PYTHON_OK=0; touch "$F2B_AUTH_LOG"
 fail2ban_select_backend
 eq "$F2B_BACKEND:$F2B_LOGPATH" "polling:$F2B_AUTH_LOG" 'auth log fallback'
+polling_config=$(fail2ban_render_config 22)
+grep -qx "logpath = $F2B_AUTH_LOG" <<< "$polling_config" || fail 'file backend must keep its logpath'
 rm "$F2B_AUTH_LOG"; touch "$F2B_SECURE_LOG"
 fail2ban_select_backend
 eq "$F2B_BACKEND:$F2B_LOGPATH" "polling:$F2B_SECURE_LOG" 'RPM log fallback'

@@ -67,6 +67,42 @@ nft_rule_exists_v4() {
     nft list chain inet sec_toolbox input 2>/dev/null | grep -q 'icmp type echo-request drop'
 }
 
+NFT_PING_COMMENT='SEC_TOOLBOX_DISABLE_PING_V1'
+IPTABLES_PING_COMMENT='SEC_TOOLBOX_DISABLE_PING_V1'
+UFW_PING_MARKER='# DISABLE_PING'
+UFW_PING_RULE='-A ufw-before-input -p icmp --icmp-type echo-request -j DROP'
+
+ufw_ping_rule_exists() {
+    [ -r "$UFW_RULES" ] || return 1
+    awk -v rule="$UFW_PING_RULE" '
+        $0 == rule { found=1 }
+        END { exit !found }
+    ' "$UFW_RULES"
+}
+
+iptables_ping_rule_exists() {
+    iptables -C INPUT -p icmp --icmp-type echo-request -j DROP >/dev/null 2>&1
+}
+
+iptables_ping_owned_rule_exists() {
+    iptables -C INPUT -p icmp --icmp-type echo-request -m comment --comment "$IPTABLES_PING_COMMENT" -j DROP >/dev/null 2>&1
+}
+
+apply_iptables_block() {
+    iptables_ping_rule_exists && return 0
+    iptables -I INPUT -p icmp --icmp-type echo-request \
+        -m comment --comment "$IPTABLES_PING_COMMENT" -j DROP
+}
+
+apply_iptables_allow() {
+    while iptables -D INPUT -p icmp --icmp-type echo-request -m comment \
+        --comment "$IPTABLES_PING_COMMENT" -j DROP 2>/dev/null; do :; done
+    if iptables_ping_rule_exists; then
+        ui_warn '发现未带本工具标记的 iptables Ping 规则，已保留；请在原规则管理工具中处理。'
+    fi
+    return 0
+}
+
 ensure_nft_chain() {
     nft list table inet sec_toolbox >/dev/null 2>&1 || nft add table inet sec_toolbox
     nft list chain inet sec_toolbox input >/dev/null 2>&1 || \
@@ -76,15 +112,37 @@ ensure_nft_chain() {
 apply_nft_block() {
     ensure_nft_chain || return 1
     nft list chain inet sec_toolbox input 2>/dev/null | grep -q 'icmp type echo-request drop' || \
-        nft add rule inet sec_toolbox input icmp type echo-request drop 2>/dev/null || return 1
+        nft add rule inet sec_toolbox input icmp type echo-request drop comment "$NFT_PING_COMMENT" 2>/dev/null || return 1
     nft list chain inet sec_toolbox input 2>/dev/null | grep -q 'icmpv6 type echo-request drop' || \
-        nft add rule inet sec_toolbox input icmpv6 type echo-request drop 2>/dev/null
+        nft add rule inet sec_toolbox input icmpv6 type echo-request drop comment "$NFT_PING_COMMENT" 2>/dev/null
 }
 
 apply_nft_allow() {
-    if nft list table inet sec_toolbox >/dev/null 2>&1; then
-        nft delete table inet sec_toolbox 2>/dev/null
+    local listing handle failed=0
+    listing=$(nft -a list chain inet sec_toolbox input 2>/dev/null) || return 0
+    while IFS= read -r handle; do
+        [[ "$handle" =~ ^[0-9]{1,20}$ ]] || continue
+        nft delete rule inet sec_toolbox input handle "$handle" 2>/dev/null || failed=1
+    done < <(printf '%s\n' "$listing" | awk -v marker="comment \"$NFT_PING_COMMENT\"" '
+        index($0, marker) && ($0 ~ /icmp type echo-request drop/ || $0 ~ /icmpv6 type echo-request drop/) {
+            if (match($0, /# handle [0-9]+/)) {
+                value=substr($0, RSTART+9, RLENGTH-9)
+                print value
+            }
+        }
+    ')
+    [ "$failed" -eq 0 ] || return 1
+    listing=$(nft -a list chain inet sec_toolbox input 2>/dev/null) || listing=''
+    if printf '%s\n' "$listing" | awk -v marker="comment \"$NFT_PING_COMMENT\"" '
+        /icmp type echo-request drop/ || /icmpv6 type echo-request drop/ {
+            if (index($0, marker) == 0) unowned=1
+        }
+        END { exit !unowned }
+    '; then
+        ui_warn '发现未带本工具标记的 nftables Ping 规则，已保留；请在原规则管理工具中处理。'
     fi
+    # The table and chain may be shared. Keep them even when they are empty.
+    return 0
 }
 
 UFW_RULES="/etc/ufw/before.rules"
@@ -95,11 +153,25 @@ apply_ufw_ping() {
     backup=$(mktemp) || { rm -f "$tmp"; return 1; }
     cp -p "$UFW_RULES" "$backup" || { rm -f "$tmp" "$backup"; return 1; }
     # 只管理 IPv4 Echo；规则必须位于已有 ACCEPT 之前，且重复应用不重复插入。
-    if ! awk -v mode="$mode" '
-        /DISABLE_PING/ { getline; next }
+    if ! awk -v mode="$mode" -v marker="$UFW_PING_MARKER" -v rule="$UFW_PING_RULE" '
+        $0 == marker {
+            saved_marker=$0
+            if (getline > 0) {
+                saved_rule=$0
+                if (saved_rule == rule) {
+                    if (mode == "block") { print saved_marker; print saved_rule; inserted=1 }
+                    next
+                }
+                print saved_marker
+                print saved_rule
+                next
+            }
+            print saved_marker
+            next
+        }
         !inserted && /^-A ufw-before-input[[:space:]]/ && mode=="block" {
-            print "# DISABLE_PING"
-            print "-A ufw-before-input -p icmp --icmp-type echo-request -j DROP"
+            print marker
+            print rule
             inserted=1
         }
         { print }
@@ -111,6 +183,9 @@ apply_ufw_ping() {
         return 1
     fi
     rm -f "$tmp" "$backup"
+    if [ "$mode" = allow ] && ufw_ping_rule_exists; then
+        ui_warn '发现未由本工具标记的 UFW Ping 规则，已保留；请在原规则管理工具中处理。'
+    fi
 }
 
 add_item() {
@@ -136,12 +211,14 @@ audit_all() {
     local fw_cmd="false"
     case "$FW_TYPE" in
         firewalld) fw_cmd="firewall-cmd --query-icmp-block=echo-request >/dev/null 2>&1" ;;
-        ufw)       fw_cmd="grep -q 'DISABLE_PING' \"$UFW_RULES\" 2>/dev/null" ;;
-        iptables)  fw_cmd="iptables -C INPUT -p icmp --icmp-type echo-request -j DROP >/dev/null 2>&1" ;;
+        ufw)       fw_cmd="ufw_ping_rule_exists" ;;
+        iptables)  fw_cmd="iptables_ping_rule_exists" ;;
         nftables)  fw_cmd="nft_rule_exists_v4" ;;
     esac
     
-    add_item "防火墙禁 Ping" "阻断 Echo 请求；IPv6 支持取决于后端" "属于防火墙规则变更，不代表无法探测" "$fw_cmd"
+    local fw_risk="属于防火墙规则变更，不代表无法探测"
+    [[ "$FW_TYPE" != nftables && "$FW_TYPE" != iptables ]] || fw_risk="nftables/iptables 规则为运行时配置，重启后可能恢复；需写入系统持久化规则"
+    add_item "防火墙禁 Ping" "阻断 Echo 请求；IPv6 支持取决于后端" "$fw_risk" "$fw_cmd"
 }
 
 # --- 3. 执行应用逻辑 ---
@@ -168,7 +245,7 @@ apply_action() {
                     nftables)
                         apply_nft_block
                         ;;
-                    iptables) iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || iptables -I INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null ;;
+                    iptables) apply_iptables_block ;;
                 esac ;;
         esac
     else
@@ -181,7 +258,7 @@ apply_action() {
                     firewalld) firewall-cmd --remove-icmp-block=echo-request --permanent >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 ;;
                     ufw) apply_ufw_ping allow ;;
                     nftables) apply_nft_allow ;;
-                    iptables) while iptables -D INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null; do :; done ;;
+                    iptables) apply_iptables_allow ;;
                 esac ;;
         esac
     fi
@@ -195,6 +272,9 @@ audit_all
 
 while true; do
     clear
+    if [[ "$FW_TYPE" == nftables || "$FW_TYPE" == iptables ]]; then
+        ui_warn '当前 nftables/iptables 规则仅修改运行态；重启后可能恢复，请将规则加入系统现有的持久化配置。'
+    fi
     echo "${BLUE}================================================================================${RESET}"
     echo "${BOLD} ID  |  设置目标      |  当前真实状态${RESET}"
     echo "${BLUE}--------------------------------------------------------------------------------${RESET}"
@@ -221,7 +301,10 @@ while true; do
     echo -e "指令: ${YELLOW}a${RESET}=全禁 | ${YELLOW}n${RESET}=全放 | ${RED}r${RESET}=应用更改 | ${CYAN}q${RESET}=返回主菜单"
     echo -ne "请输入编号翻转或指令: "
     
-    read -r RawInput 
+    if ! IFS= read -r RawInput; then
+        clear 2>/dev/null || true
+        exit 0
+    fi
     input=$(echo "$RawInput" | tr ',' ' ' | xargs)
 
     case "$input" in

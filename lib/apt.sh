@@ -13,11 +13,13 @@ APT_MIRROR_HOSTS=(
 mirror_time() {
     local url="$1" file="$2" elapsed start end
     if command -v curl >/dev/null 2>&1; then
-        elapsed=$(curl -fsSL --connect-timeout 3 --max-time 12 --max-filesize 4194304 \
+        elapsed=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 12 --max-filesize 4194304 \
             -o "$file" -w '%{time_total}' "$url" 2>/dev/null) || return 1
     elif command -v wget >/dev/null 2>&1; then
         start=$(date +%s%N)
-        wget -q --timeout=12 --tries=1 -O "$file" "$url" || return 1
+        # Keep a malicious or broken mirror from filling the temporary filesystem.
+        (ulimit -f 4096; wget -q --https-only --max-redirect=0 --timeout=12 --tries=1 -O "$file" "$url") || { rm -f -- "$file"; return 1; }
+        [ "$(wc -c < "$file")" -le 4194304 ] || { rm -f -- "$file"; return 1; }
         end=$(date +%s%N)
         elapsed=$(awk -v start="$start" -v end="$end" 'BEGIN { printf "%.6f", (end-start)/1000000000 }')
     else
@@ -53,12 +55,25 @@ rank_apt_mirrors() {
     sort -n "$work/ranking" | awk '{ print $2 }'
 }
 
+apt_prepare_partial_dir() {
+    local partial="$1"
+    if [ "$(id -u)" -eq 0 ]; then
+        # APT drops its index fetcher to _apt; that user must own the writable
+        # partial directory, as it does under /var/lib/apt/lists.
+        chown _apt "$partial" && chmod 700 "$partial"
+    else
+        # Source-rewrite tests run unprivileged and never invoke apt-get.
+        chmod 755 "$partial"
+    fi
+}
+
 prepare_apt_candidate() {
     local stage="$1" mirror="$2" source_file dest
     mkdir -p "$stage/etc/sources.list.d" "$stage/lists/partial" || return 1
     # apt drops network workers to _apt; keep the temporary validation tree
     # traversable while source files remain readable and are never live paths.
-    chmod 755 "$stage" "$stage/lists" "$stage/lists/partial" || return 1
+    chmod 755 "$stage" "$stage/lists" || return 1
+    apt_prepare_partial_dir "$stage/lists/partial" || return 1
     chmod 700 "$stage/etc" || return 1
     : > "$stage/etc/sources.list"
     [ ! -f "$APT_ETC/sources.list" ] || cp -p "$APT_ETC/sources.list" "$stage/etc/sources.list" || return 1

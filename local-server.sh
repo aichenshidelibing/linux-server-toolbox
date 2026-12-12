@@ -5,6 +5,8 @@ LS_ETC_ROOT=${LS_ETC_ROOT:-/etc}
 LS_SYS_ROOT=${LS_SYS_ROOT:-/sys}
 LS_PROC_ROOT=${LS_PROC_ROOT:-/proc}
 LS_STATE_ROOT=${LS_STATE_ROOT:-/var/lib/linux-server-toolbox/local-server}
+LS_CLOUD_RUNTIME_CONFIG=${LS_CLOUD_RUNTIME_CONFIG:-/run/cloud-init/network-config.json}
+LS_CLOUD_INSTANCE_CONFIG=${LS_CLOUD_INSTANCE_CONFIG:-/var/lib/cloud/instance/network-config.json}
 LS_SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
 
 ls_info() { printf '[INFO] %s\n' "$*" >&2; }
@@ -511,8 +513,8 @@ ls_require_write() {
     if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet; then
         ls_error '容器内不修改共享网络。'; return 1
     fi
-    if [ -e "$LS_ETC_ROOT/cloud/cloud.cfg" ] || [ -d "$LS_ETC_ROOT/cloud/cloud.cfg.d" ]; then
-        ls_error '发现cloud-init配置，需先由管理员确认并解除网络托管；本工具不接管。'; return 1
+    if ls_cloud_init_network_owned; then
+        ls_error '检测到 cloud-init 正在管理网络配置；请先确认并解除对应网络托管。'; return 1
     fi
     ls_path_secure "$LS_STATE_ROOT" directory || { ls_error '备份路径所有权/权限不安全。'; return 1; }
 }
@@ -586,17 +588,27 @@ ls_plan_context_ready() {
     }
 }
 ls_verify_plan() {
-    local state=$1 iface backend mode op temp target result=0 attempt ready=0
+    local state=$1 iface backend mode op temp target result=0 attempt ready=0 verify_deadline remaining
     iface=$(ls_python get "$state" interface) || return 1
     backend=$(ls_python get "$state" backend) || return 1
     mode=$(ls_python get "$state" dns_mode) || return 1
     op=$(ls_python get "$state" operation) || return 1
     temp=$(mktemp -d) || return 1
     if [ "$op" = static ] || [ "$op" = dhcp ]; then
-        for attempt in {1..8}; do
+        # Give DHCP and slow static reconfiguration time to settle, while
+        # never extending the transaction's shared command deadline.
+        verify_deadline=$((SECONDS+60))
+        if [ "${LS_COMMAND_DEADLINE:-0}" -gt 0 ] &&
+           [ "$LS_COMMAND_DEADLINE" -lt "$verify_deadline" ]; then
+            verify_deadline=$LS_COMMAND_DEADLINE
+        fi
+        for ((attempt=0; attempt<60; attempt++)); do
+            [ "$SECONDS" -lt "$verify_deadline" ] || break
             ls_exec ip -4 -j address show dev "$iface" >"$temp/addresses" &&
                 ls_exec ip -4 -j route show default dev "$iface" >"$temp/routes" || break
             if ls_python verify-address "$state" "$temp/addresses" "$temp/routes" 2>"$temp/verify-error"; then ready=1; break; fi
+            remaining=$((verify_deadline-SECONDS))
+            [ "$remaining" -gt 0 ] || break
             sleep 1
         done
         if [ "$ready" = 0 ]; then cat "$temp/verify-error" 2>/dev/null >&2; result=1; fi
@@ -1226,8 +1238,142 @@ ls_identity_paths_safe() {
         else ls_path_secure "$(dirname -- "$path")" directory || return 1; fi
     done
 }
+ls_cloud_init_service_manages() {
+    local unit
+    for unit in cloud-init-local.service cloud-init.service cloud-config.service cloud-final.service; do
+        ls_exec systemctl is-active --quiet "$unit" >/dev/null 2>&1 && return 0
+        ls_exec systemctl is-enabled --quiet "$unit" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+ls_cloud_init_config_value() {
+    local key=$1 root="${LS_CLOUD_CONFIG_ROOT:-$LS_ETC_ROOT/cloud}"
+    case "$key" in preserve_hostname|manage_resolv_conf) ;; *) return 2 ;; esac
+    /usr/bin/python3 - "$root" "$key" <<'PY'
+import glob, os, sys
+root, key = sys.argv[1:]
+try:
+    import yaml
+except Exception:
+    print('unknown')
+    raise SystemExit(0)
+if os.path.islink(root) or (os.path.lexists(root) and not os.path.isdir(root)):
+    print('unknown')
+    raise SystemExit(0)
+files = []
+base = os.path.join(root, 'cloud.cfg')
+if os.path.lexists(base): files.append(base)
+dropin_dir = os.path.join(root, 'cloud.cfg.d')
+if os.path.islink(dropin_dir) or (os.path.lexists(dropin_dir) and not os.path.isdir(dropin_dir)):
+    print('unknown')
+    raise SystemExit(0)
+files.extend(sorted(glob.glob(os.path.join(dropin_dir, '*.cfg'))))
+value = 'unset'
+class UniqueLoader(yaml.SafeLoader): pass
+def mapping(loader, node, deep=False):
+    result = {}
+    for k, v in node.value:
+        key_obj = loader.construct_object(k, deep=deep)
+        if key_obj in result: raise ValueError('duplicate YAML key')
+        result[key_obj] = loader.construct_object(v, deep=deep)
+    return result
+UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+for path in files:
+    try:
+        if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 1024*1024:
+            raise ValueError('unsafe cloud-init config')
+        with open(path, encoding='utf-8') as stream: data = yaml.load(stream, Loader=UniqueLoader)
+        if data is None: continue
+        if not isinstance(data, dict): raise ValueError('invalid cloud-init config')
+        if key in data:
+            if type(data[key]) is not bool: raise ValueError('non-boolean cloud-init setting')
+            value = 'true' if data[key] else 'false'
+    except Exception:
+        value = 'unknown'
+        break
+print(value)
+PY
+}
+ls_cloud_init_network_config() {
+    local root="${LS_CLOUD_CONFIG_ROOT:-$LS_ETC_ROOT/cloud}" runtime="${LS_CLOUD_RUNTIME_CONFIG:-/run/cloud-init/network-config.json}" instance="${LS_CLOUD_INSTANCE_CONFIG:-/var/lib/cloud/instance/network-config.json}"
+    /usr/bin/python3 - "$root" "$runtime" "$instance" <<'PY'
+import glob, json, os, sys
+root, runtime, instance = sys.argv[1:]
+try:
+    import yaml
+except Exception:
+    print('unknown')
+    raise SystemExit(0)
+if os.path.islink(root) or (os.path.lexists(root) and not os.path.isdir(root)):
+    print('unknown')
+    raise SystemExit(0)
+files = []
+base = os.path.join(root, 'cloud.cfg')
+if os.path.lexists(base): files.append(base)
+dropin_dir = os.path.join(root, 'cloud.cfg.d')
+if os.path.islink(dropin_dir) or (os.path.lexists(dropin_dir) and not os.path.isdir(dropin_dir)):
+    print('unknown')
+    raise SystemExit(0)
+files.extend(sorted(glob.glob(os.path.join(dropin_dir, '*.cfg'))))
+configured = disabled = False
+class UniqueLoader(yaml.SafeLoader): pass
+def mapping(loader, node, deep=False):
+    result = {}
+    for k, v in node.value:
+        key_obj = loader.construct_object(k, deep=deep)
+        if key_obj in result: raise ValueError('duplicate YAML key')
+        result[key_obj] = loader.construct_object(v, deep=deep)
+    return result
+UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+for path in files:
+    try:
+        if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 1024*1024:
+            raise ValueError('unsafe cloud-init config')
+        with open(path, encoding='utf-8') as stream: data = yaml.load(stream, Loader=UniqueLoader)
+        if data is None: continue
+        if not isinstance(data, dict): raise ValueError('invalid cloud-init config')
+        network = data.get('network')
+        if network in (None, {}): continue
+        if isinstance(network, dict) and network == {'config': 'disabled'}:
+            disabled = True
+        else:
+            configured = True
+    except Exception:
+        print('unknown')
+        raise SystemExit(0)
+if configured:
+    print('configured')
+    raise SystemExit(0)
+if disabled:
+    print('disabled')
+    raise SystemExit(0)
+runtime_configured = False
+for path in (runtime, instance):
+    try:
+        if not os.path.lexists(path): continue
+        if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 1024*1024:
+            raise ValueError('unsafe runtime network config')
+        with open(path, encoding='utf-8') as stream: value = json.load(stream)
+        if value in (None, {}): continue
+        if isinstance(value, dict) and value == {'config': 'disabled'}: continue
+        runtime_configured = True
+    except Exception:
+        print('unknown')
+        raise SystemExit(0)
+print('configured' if runtime_configured else 'absent')
+PY
+}
+ls_cloud_init_network_owned() {
+    local status
+    ls_cloud_init_service_manages || return 1
+    status=$(ls_cloud_init_network_config) || return 0
+    case "$status" in configured|unknown) return 0;; disabled|absent) return 1;; *) return 0;; esac
+}
 ls_hostname_cloud_owned() {
-    [ -e "$LS_ETC_ROOT/cloud/cloud.cfg" ] || [ -d "$LS_ETC_ROOT/cloud/cloud.cfg.d" ]
+    local preserve
+    ls_cloud_init_service_manages || return 1
+    preserve=$(ls_cloud_init_config_value preserve_hostname) || return 0
+    case "$preserve" in true) return 1;; false|unset|unknown) return 0;; *) return 0;; esac
 }
 ls_set_hostname() (
     local desired=${1:-} old_static old_transient work backup state failed=0

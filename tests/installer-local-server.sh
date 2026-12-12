@@ -17,12 +17,21 @@ export USE_EMOJI=0 SEC_TOOLBOX_VERSION=4.5.0
     cmd_exists() { [ "$1" = wget ]; }
     RESPONSE=valid
     wget() {
-        printf '%s\n' "$6" >> "$TMP/urls"
+        local output= url= arg https_only=0 redirect_limit=0
+        while [ "$#" -gt 0 ]; do
+            arg=$1
+            [ "$arg" = --https-only ] && https_only=1
+            [ "$arg" = --max-redirect=0 ] && redirect_limit=1
+            if [ "$arg" = -O ]; then output=$2; shift 2; continue; fi
+            url=$arg; shift
+        done
+        [ "$https_only" = 1 ] && [ "$redirect_limit" = 1 ] || fail 'wget downloads must reject redirects'
+        printf '%s\n' "$url" >> "$TMP/urls"
         case "$RESPONSE" in
-            valid) printf '#!/usr/bin/env bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho fixture\n' > "$5";;
-            html) printf '<html>unavailable</html>\n' > "$5";;
-            invalid) printf '#!/usr/bin/env bash\n# <SEC_SCRIPT_MARKER_v2.3>\nif (\n' > "$5";;
-            failed) printf 'partial\n' > "$5"; return 1;;
+            valid) printf '#!/usr/bin/env bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho fixture\n' > "$output";;
+            html) printf '<html>unavailable</html>\n' > "$output";;
+            invalid) printf '#!/usr/bin/env bash\n# <SEC_SCRIPT_MARKER_v2.3>\nif (\n' > "$output";;
+            failed) printf 'partial\n' > "$output"; return 1;;
         esac
     }
     download_module local-server.sh >/dev/null

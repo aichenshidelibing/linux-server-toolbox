@@ -76,7 +76,6 @@ fail2ban_render_config() {
 enabled = true
 filter = sshd
 backend = $F2B_BACKEND
-logpath = $F2B_LOGPATH
 port = $ports
 banaction = $F2B_ACTION
 action = %(action_)s
@@ -84,6 +83,9 @@ bantime = 1h
 findtime = 10m
 maxretry = 5
 EOF
+    if [ "$F2B_BACKEND" != systemd ]; then
+        printf 'logpath = %s\n' "$F2B_LOGPATH"
+    fi
     [ "$F2B_BACKEND" != systemd ] || printf '%s\n' 'journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session'
     return 0
 }

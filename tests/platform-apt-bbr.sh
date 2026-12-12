@@ -62,6 +62,15 @@ Components: main
 CONFIG
 cp "$APT_ETC/sources.list.d/ubuntu.sources" "$TMP/original"
 cp "$APT_ETC/sources.list.d/vendor.list" "$TMP/vendor"
+mkdir -p "$TMP/partial-fixture"
+(
+    id() { [ "$1" = -u ] && { echo 0; return; }; return 1; }
+    chown() { printf 'chown %s %s\n' "$1" "$2" >> "$TMP/partial-ops"; }
+    chmod() { printf 'chmod %s %s\n' "$1" "$2" >> "$TMP/partial-ops"; }
+    apt_prepare_partial_dir "$TMP/partial-fixture"
+)
+grep -qx "chown _apt $TMP/partial-fixture" "$TMP/partial-ops" || fail 'root APT staging must grant _apt ownership'
+grep -qx "chmod 700 $TMP/partial-fixture" "$TMP/partial-ops" || fail 'APT partial directory must be private and writable by _apt'
 prepare_apt_candidate "$TMP/stage" https://mirrors.aliyun.com/ubuntu
 (
     APT_ETC="$TMP/incomplete-apt"
@@ -93,6 +102,22 @@ printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg
 prepare_apt_candidate "$TMP/legacy" https://mirrors.tuna.tsinghua.edu.cn/ubuntu
 grep -q '^deb \[arch=amd64 signed-by=' "$TMP/legacy/etc/sources.list"
 eq "$(grep -c '^deb ' "$TMP/legacy/etc/sources.list")" 2 'no duplicated sources'
+APT_CODENAME=noble APT_ARCH=amd64
+curl() {
+    local output= argument saw_https=0 saw_https_redirect=0
+    while [ "$#" -gt 0 ]; do
+        argument=$1
+        [ "$argument" = --proto ] && [ "${2:-}" = '=https' ] && saw_https=1
+        [ "$argument" = --proto-redir ] && [ "${2:-}" = '=https' ] && saw_https_redirect=1
+        if [ "$argument" = -o ]; then output=$2; shift 2; continue; fi
+        shift
+    done
+    [ "$saw_https" = 1 ] && [ "$saw_https_redirect" = 1 ] || fail 'APT metadata probe must forbid HTTP redirects'
+    printf '%s\n' '-----BEGIN PGP SIGNED MESSAGE-----' 'Codename: noble' 'Architectures: amd64 arm64' > "$output"
+    printf '0.125000'
+}
+eq "$(mirror_time https://mirror.example/noble/dists/noble/InRelease "$TMP/probe-inrelease")" 0.125000 'APT mirror HTTPS timing'
+grep -q 'Codename: noble' "$TMP/probe-inrelease"
 # Ranked metadata timings: fastest candidate first, no fourth domestic vendor.
 mirror_time() {
     case "$1" in *tsinghua*) echo 0.3;; *aliyun*) echo 0.1;; *tencent*) echo 0.2;; *) return 1;; esac
@@ -116,6 +141,34 @@ eq "$(wc -l < "$TMP/ranked" | tr -d ' ')" 3 'candidate count'
     eq "$(mirror_time https://mirror.example/test "$TMP/metadata")" 0.125 'metadata probe'
     curl() { printf 0.01; return 22; }
     if mirror_time https://mirror.example/test "$TMP/metadata" >/dev/null; then fail 'HTTP error accepted'; fi
+)
+# The wget fallback must refuse all redirects and cap hostile metadata output.
+(
+    source "$ROOT/lib/apt.sh"
+    command() {
+        if [[ "${1:-}" = -v && "${2:-}" = curl ]]; then return 1; fi
+        builtin command "$@"
+    }
+    WGET_MODE=valid
+    wget() {
+        local output= arg redirect_limit=0
+        while [ "$#" -gt 0 ]; do
+            arg=$1
+            [ "$arg" = --max-redirect=0 ] && redirect_limit=1
+            if [ "$arg" = -O ]; then output=$2; shift 2; continue; fi
+            shift
+        done
+        [ "$redirect_limit" = 1 ] || fail 'APT wget must reject redirects'
+        if [ "$WGET_MODE" = large ]; then
+            dd if=/dev/zero of="$output" bs=1M count=6 status=none
+        else
+            printf '%s\n' '-----BEGIN PGP SIGNED MESSAGE-----' 'Codename: noble' 'Architectures: amd64 arm64' > "$output"
+        fi
+    }
+    mirror_time https://mirror.example/test "$TMP/wget-metadata" >/dev/null || fail 'valid HTTPS wget metadata rejected'
+    WGET_MODE=large
+    if mirror_time https://mirror.example/large "$TMP/wget-large" >/dev/null 2>&1; then fail 'oversized wget metadata accepted'; fi
+    [ ! -e "$TMP/wget-large" ] || fail 'oversized wget metadata was retained'
 )
 # Validate no original sources.list is required on Debian container images.
 (

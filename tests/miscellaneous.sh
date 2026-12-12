@@ -232,8 +232,17 @@ echo 'PASS: Miscellaneous dependencies include certificates and stop on a failed
     SEC_GITHUB_ACCEL_FILE="$TMP/download-targets/preferred-mirrors"
     cmd_exists() { [ "$1" = wget ]; }
     wget() {
-        printf '%s\n' "$6" > "$TMP/downloaded-url"
-        printf '#!/usr/bin/env bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho fixture\n' > "$5"
+        local output= url= arg https_only=0 redirect_limit=0
+        while [ "$#" -gt 0 ]; do
+            arg=$1
+            [ "$arg" = --https-only ] && https_only=1
+            [ "$arg" = --max-redirect=0 ] && redirect_limit=1
+            if [ "$arg" = -O ]; then output=$2; shift 2; continue; fi
+            url=$arg; shift
+        done
+        [ "$https_only" = 1 ] && [ "$redirect_limit" = 1 ] || fail 'wget downloads must reject redirects'
+        printf '%s\n' "$url" > "$TMP/downloaded-url"
+        printf '#!/usr/bin/env bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho fixture\n' > "$output"
     }
     download_script miscellaneous.sh >/dev/null
     eq "$(cat "$TMP/downloaded-url")" 'https://gh-proxy.org/https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main/miscellaneous.sh' 'new repository default URL'
