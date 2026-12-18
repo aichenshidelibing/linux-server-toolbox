@@ -217,13 +217,19 @@ enable_bbr_auto() {
     prepare_bbr_kernel || return 1
     variant=$(choose_bbr_algorithm) || { bbr_explain_unavailable; return 1; }
     [ ! -L "$BBR_SYSCTL_FILE" ] || { ui_fail "BBR 配置为符号链接，请手动处理。"; return 1; }
+    if [ -e "$BBR_SYSCTL_FILE" ] && { [ ! -f "$BBR_SYSCTL_FILE" ] ||
+       ! grep -Fxq '# Managed by sec-toolbox; bbr name is not a version guarantee.' "$BBR_SYSCTL_FILE"; }; then
+        ui_fail "现有配置非本工具托管，未覆盖: $BBR_SYSCTL_FILE"
+        return 1
+    fi
     if bbr_persistence_conflicts "$variant"; then ui_fail "BBR 已可用，但 ${BBR_CONFLICT_FILE:-已有 sysctl 文件} 包含冲突的算法/队列设置，未覆盖该配置。"; return 1; fi
     old_algo=$(bbr_sysctl -n net.ipv4.tcp_congestion_control) || return 1
     old_qdisc=$(bbr_sysctl -n net.core.default_qdisc) || { ui_fail '无法读取默认队列接口，未修改配置；请检查内核网络调度和权限。'; return 1; }
+    [ ! -L "$BBR_BACKUP_ROOT" ] || return 1
     mkdir -p "$BBR_BACKUP_ROOT" "$(dirname "$BBR_SYSCTL_FILE")" || return 1
     chmod 700 "$BBR_BACKUP_ROOT" || return 1
     backup=$(mktemp -d "$BBR_BACKUP_ROOT/bbr_$(date +%Y%m%d_%H%M%S).XXXXXX") || return 1
-    printf 'algorithm=%s\nqdisc=%s\n' "$old_algo" "$old_qdisc" > "$backup/runtime"
+    printf 'algorithm=%s\nqdisc=%s\n' "$old_algo" "$old_qdisc" > "$backup/runtime" || return 1
     [ ! -e "$BBR_SYSCTL_FILE" ] || cp -p "$BBR_SYSCTL_FILE" "$backup/config" || return 1
     tmp=$(mktemp "${BBR_SYSCTL_FILE}.XXXXXX") || return 1
     if ! printf '# Managed by sec-toolbox; bbr name is not a version guarantee.\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = %s\n' "$variant" > "$tmp" || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$BBR_SYSCTL_FILE"; then rm -f "$tmp"; return 1; fi

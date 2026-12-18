@@ -24,9 +24,19 @@ if certificate_is_public_ip 10.1.2.3; then fail 'private IPv4 accepted as public
 if certificate_is_public_ip 2001:db8::1; then fail 'documentation IPv6 accepted as public'; fi
 echo 'PASS: domain validation and public-address checks'
 
+(
+    ss() { return 1; }
+    if certificate_port80_free 2>/dev/null; then fail 'failed listener query treated as free'; fi
+    ss() { printf 'LISTEN 0 128 *:80 *:*\n'; }
+    if certificate_port80_free 2>/dev/null; then fail 'occupied HTTP port treated as free'; fi
+    ss() { return 0; }
+    certificate_port80_free || fail 'free HTTP port rejected'
+)
+echo 'PASS: certificate port preflight fails closed on query errors'
+
 CERT_CA=letsencrypt
 certificate_acme_args
-eq "${CERT_ACME_ARGS[*]}" "--home $CERT_ACME_HOME --config-home $CERT_ACME_HOME --server letsencrypt" 'explicit Let’s Encrypt CA selection'
+eq "${CERT_ACME_ARGS[*]}" "--home $CERT_ACME_HOME --config-home $CERT_ACME_HOME --server letsencrypt" 'explicit Let\x27s Encrypt CA selection'
 CERT_CA=litessl CERT_EAB_KID=test-kid CERT_EAB_HMAC=test-secret
 certificate_acme_args
 eq "${CERT_ACME_ARGS[*]}" "--home $CERT_ACME_HOME --config-home $CERT_ACME_HOME --server $CERT_LITESSL_DIRECTORY" 'LiteSSL base arguments'

@@ -20,6 +20,7 @@ fixture() {
     printf '[DEFAULT]\nignoreip = 127.0.0.1 192.0.2.1\n[custom-jail]\nenabled = false\n' > "$F2B_CONFIG_DIR/jail.local"
     cp "$F2B_CONFIG_DIR/jail.local" "$TMP/$1/jail-original"
     printf 0 > "$ACTIVE"; printf 0 > "$ENABLED"; : > "$CALLS"
+    SS_LISTING="" RELOAD_FAIL=0
     SSH_OUTPUT=$'port 22\nport 2222\nport 22'
     SSH_ERROR=0 SOCKET1=0 SOCKET2=0 LISTEN1='[::]:2200 (Stream)' LISTEN2='0.0.0.0:2223 (Stream)'
     JOURNAL_OK=1 PYTHON_OK=1 NFT_OK=1 IPT_OK=1 MASKED=0 HOST_READY=1
@@ -30,6 +31,7 @@ stat() {
     if [ "$*" = "-c %u $(dirname "$F2B_LOCK_FILE")" ]; then printf '0\n'
     else command stat "$@"; fi
 }
+ss() { printf '%s\n' "$SS_LISTING"; }
 sshd() { [ "$SSH_ERROR" = 0 ] || return 1; printf '%s\n' "$SSH_OUTPUT"; }
 mock_python() { [ "$PYTHON_OK" = 1 ]; }
 journalctl() { [ "$JOURNAL_OK" = 1 ]; }
@@ -70,6 +72,8 @@ systemctl() {
 fail2ban-client() {
     case "$*" in
         "-c $F2B_CONFIG_DIR -t") printf 'validate\n' >> "$CALLS"; [ "$VALIDATE_FAIL" = 0 ];;
+        'get sshd actions') printf 'The jail sshd has the following actions:\n%s\n' "$F2B_ACTION";;
+        'reload --restart sshd') printf 'reload\n' >> "$CALLS"; [ "$RELOAD_FAIL" = 0 ];;
         'status sshd') [ "$(cat "$ACTIVE")" = 1 ] && [ "$JAIL_FAIL" = 0 ];;
         'get sshd action nftables-multiport port'|'get sshd action iptables-multiport port')
             if [ -n "$PORT_OVERRIDE" ]; then echo "$PORT_OVERRIDE"
@@ -94,7 +98,36 @@ SSH_ERROR=1
 if fail2ban_ssh_ports >/dev/null; then fail 'invalid SSH config accepted'; fi
 echo 'PASS: effective SSH ports, socket activation, duplicate and invalid listeners'
 
+fixture runtime
+SSH_OUTPUT=$'port 22\nlistenaddress 127.0.0.1:2200\nlistenaddress [::]:3022'
+eq "$(fail2ban_ssh_ports)" 2200,3022 'ListenAddress takes precedence over Port'
+SSH_ERROR=1
+SS_LISTING='LISTEN 0 128 0.0.0.0:4022 0.0.0.0:* users:(("sshd",pid=42,fd=3))
+LISTEN 0 128 [::]:4022 [::]:* users:(("sshd",pid=42,fd=4))
+LISTEN 0 128 *:2222 *:* users:(("sshd",pid=42,fd=5))
+LISTEN 0 128 [::1]:4023 [::]:* users:(("sshd-session",pid=7,fd=3))
+LISTEN 0 128 *:443 *:* users:(("nginx",pid=5,fd=3))
+ESTAB 0 0 *:22 *:53000 users:(("sshd",pid=42,fd=6))'
+eq "$(fail2ban_ssh_ports)" 2222,4022 'live sshd listeners without usable sshd -T'
+SOCKET1=1 LISTEN1='[::]:5000 (Stream) 0.0.0.0:02022 (Stream)'
+eq "$(fail2ban_ssh_ports)" 2022,5000 'active sockets outrank stale config'
+LISTEN1='[::]:2222 (Stream) /tmp/fake:80 (Stream)'
+if fail2ban_ssh_ports; then fail 'socket with partial invalid data accepted'; fi
+SOCKET1=0 SSH_ERROR=0
+SS_LISTING+='
+LISTEN 0 128 *:65536 *:* users:(("sshd",pid=42,fd=7))'
+if fail2ban_ssh_ports; then fail 'invalid live listener fell back to config'; fi
+SS_LISTING=''
+for SSH_OUTPUT in '' 'port 0' 'port 9999999' 'port abc' 'listenaddress *:no' $'port 22\nport 0'; do
+    if install_fail2ban; then fail 'invalid or unknown ports accepted'; fi
+done
+[ ! -s "$CALLS" ] || fail 'unknown SSH ports triggered package installation'
+echo 'PASS: live IPv4 and IPv6, explicit ListenAddress, socket parsing and fail-closed port checks'
+
 fixture backends
+many_ports=$(seq -s, 1 16)
+if fail2ban_check_port_count iptables-multiport "$many_ports"; then fail 'iptables port count overflow accepted'; fi
+fail2ban_check_port_count nftables-multiport "$many_ports" || fail 'nftables port count limited incorrectly'
 fail2ban_select_backend
 eq "$F2B_BACKEND:$F2B_LOGPATH" systemd: 'journal without auth.log'
 systemd_config=$(fail2ban_render_config 22)
@@ -171,7 +204,7 @@ eq "$(cat "$ACTIVE")$(cat "$ENABLED")" 00 'post-install service state rolled bac
 echo 'PASS: package/configuration/startup/runtime/enable failures restore config and service state'
 
 fixture gates
-mkdir -p -m 700 "$(dirname "$F2B_LOCK_FILE")"
+mkdir -m 700 "$(dirname "$F2B_LOCK_FILE")"
 ln -s "$F2B_CONFIG_DIR/jail.local" "$F2B_LOCK_FILE"
 if install_fail2ban >/dev/null 2>&1; then fail 'lock symlink accepted'; fi
 cmp "$F2B_CONFIG_DIR/jail.local" "$TMP/gates/jail-original"
@@ -195,7 +228,81 @@ if install_fail2ban >/dev/null 2>&1; then fail 'missing systemd accepted'; fi
 [ ! -s "$CALLS" ] || fail 'package installation before systemd check'
 echo 'PASS: masked service, unowned config, symlink and systemd guards'
 
+fixture sync
+install_fail2ban
+: > "$CALLS"
+sed -i 's/maxretry = 5/maxretry = 3/' "$MANAGED"
+SSH_OUTPUT=$'port 2323\nport 2022'
+if fail2ban_is_protected; then fail 'stale running jail was marked protected'; fi
+fail2ban_sync_ssh_ports
+grep -qx 'port = 2022,2323' "$MANAGED"
+grep -qx 'maxretry = 3' "$MANAGED"
+cmp "$F2B_CONFIG_DIR/jail.local" "$TMP/sync/jail-original"
+fail2ban_is_protected || fail 'matching jail rejected'
+fail2ban_sync_ssh_ports
+eq "$(cat "$CALLS")" $'validate\nreload' 'only reload SSH jail once, without package or service changes'
+cp "$MANAGED" "$TMP/pre-sync"
+SSH_OUTPUT='port 4242'
+VALIDATE_FAIL=1
+if fail2ban_sync_ssh_ports; then fail 'failed validation accepted'; fi
+cmp "$TMP/pre-sync" "$MANAGED"
+VALIDATE_FAIL=0 RELOAD_FAIL=1
+if fail2ban_sync_ssh_ports; then fail 'failed reload accepted'; fi
+cmp "$TMP/pre-sync" "$MANAGED"
+RELOAD_FAIL=0 PORT_OVERRIDE=22
+if fail2ban_sync_ssh_ports; then fail 'stale runtime port accepted'; fi
+cmp "$TMP/pre-sync" "$MANAGED"
+PORT_OVERRIDE=""
+: > "$CALLS"; printf 0 > "$ACTIVE"
+fail2ban_sync_ssh_ports
+eq "$(cat "$CALLS")" validate 'inactive service should remain stopped'
+grep -qx 'port = 4242' "$MANAGED"
+rm "$MANAGED"
+fail2ban_sync_ssh_ports
+[ ! -e "$MANAGED" ] || fail 'sync claimed unmanaged jail'
+ln -s "$F2B_CONFIG_DIR/jail.local" "$MANAGED"
+if fail2ban_sync_ssh_ports; then fail 'sync followed symlink'; fi
+cmp "$F2B_CONFIG_DIR/jail.local" "$TMP/sync/jail-original"
+echo 'PASS: managed port sync, idempotence, rollback, stopped services and ownership'
+
+(
+    fixture policy
+    source "$ROOT/ssh-policy.sh"
+    SSHD_CONFIG="$TMP/policy/sshd_config" SSHD_DROPIN_DIR="$TMP/policy/sshd_config.d"
+    SSHD_DROPIN_FILE="$SSHD_DROPIN_DIR/99-sec-toolbox.conf"
+    KEY_PATH="$TMP/policy/id_ed25519" AUTH_KEYS="$TMP/policy/authorized_keys"
+    BACKUP_ROOT="$TMP/policy/ssh-backups"
+    printf 'Port 22\n' > "$SSHD_CONFIG"
+    sshd_effective_config() { awk 'tolower($1)=="port" {print "port",$2}' "$SSHD_CONFIG"; }
+    sshd_test() { :; }
+    show_status() { :; }
+    port_is_in_use() { return 1; }
+    STUCK=0
+    reload_ssh_safe() {
+        local port
+        port=$(get_sshd_listen_ports) || return 1
+        [ "$STUCK" = 0 ] || return 0
+        SS_LISTING="LISTEN 0 128 *:$port *:* users:((\"sshd\",pid=42,fd=3))"
+    }
+    reload_ssh_safe
+    install_fail2ban >/dev/null
+    configure_ssh_port <<< $'2222\nCHANGE PORT' >/dev/null
+    grep -qx 'port = 2222' "$MANAGED"
+    rollback_latest_backup <<< 'ROLLBACK SSH' >/dev/null
+    grep -qx 'port = 22' "$MANAGED"
+    STUCK=1
+    if configure_ssh_port <<< $'2323\nCHANGE PORT' >/dev/null; then fail 'unchanged listener accepted'; fi
+    eq "$(get_sshd_listen_ports)" 22 'listener failure rolls back SSH'
+    STUCK=0 VALIDATE_FAIL=1
+    if configure_ssh_port <<< $'2223\nCHANGE PORT' >/dev/null; then fail 'failed Fail2ban update accepted'; fi
+    eq "$(get_sshd_listen_ports)" 22 'Fail2ban failure rolls back SSH'
+    eq "$(fail2ban_ss_ports)" 22 'old SSH service reloaded'
+    grep -qx 'port = 22' "$MANAGED"
+)
+echo 'PASS: SSH port change, manual restore, listener timeout and joint rollback'
+
 fixture audit
+PORT_OVERRIDE="2222, 22"
 if fail2ban_is_protected; then fail 'installed but stopped service marked protected'; fi
 printf 1 > "$ACTIVE"; JAIL_FAIL=1
 if fail2ban_is_protected; then fail 'missing SSH jail marked protected'; fi

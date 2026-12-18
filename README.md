@@ -21,6 +21,10 @@
 
 请使用具有 **root** 权限的终端执行。
 
+### 使用完整副本
+
+进入解压后的项目目录，运行 `sudo bash install.sh --local`。主控台直接使用当前副本，不会用线上分支替换修改过的文件。选择安装 Fail2ban 等软件时，包管理器仍需要可用的软件源。
+
 ### 官方源
 
 ```bash
@@ -31,11 +35,8 @@ chmod +x install.sh
 
 ### GitHub 访问困难时
 
-```bash
-wget -qO install.sh https://gh-proxy.org/https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/refs/heads/main/install.sh
-chmod +x install.sh
-./install.sh
-```
+可以在能访问 GitHub 的机器上下载完整仓库，再复制到服务器，按上面的完整副本方式启动。
+安装器默认从 `raw.githubusercontent.com` 下载。若已有 `/etc/sec-toolbox/github-mirrors`，会优先使用其中第一个有效的 HTTPS 地址。加速服务能改变脚本内容，请只使用可信服务。
 
 ## 推荐使用流程
 
@@ -65,6 +66,10 @@ chmod +x install.sh
 - `[9]` 下载中心：下载或更新子脚本。
 - `[10]` 本地服务器：网络、系统资源、磁盘健康、主机与时间、服务和日志管理。
 
+### 4.7.0 更新
+
+SSH 策略中心与 Fail2ban 共用端口检测。通过工具改端口或恢复备份时，会同步已托管的 SSH jail。外部改端口后可用 SSH 策略中心的 `[s]` 单独同步。升级时请同时更新 `install.sh`、`system-hardening.sh`、`ssh-policy.sh` 和 `lib/fail2ban.sh`。
+
 ### 4.6.1 更新
 
 为 `install.sh` 首页增加系统资源仪表盘。请重新下载主控台以获得新首页，更新子脚本不会替换 `install.sh`。
@@ -82,6 +87,8 @@ chmod +x install.sh
 
 ## 本地验证
 
+离线测试需要 Bash、GNU 常用命令、`ssh-keygen`、`jq` 和可由 `/usr/bin/python3` 导入的 PyYAML（Debian / Ubuntu 包名 `python3-yaml`）。测试使用临时文件和模拟服务，无需 root。
+
 修改脚本后建议先运行：
 
 ```bash
@@ -94,6 +101,8 @@ bash tests/miscellaneous.sh
 bash tests/dns-manager.sh
 bash tests/certificate.sh
 bash tests/fail2ban.sh
+bash tests/ping-control-safety.sh
+bash tests/system-hardening-safety.sh
 bash tests/local-server.sh
 bash tests/local-server-extras.sh
 bash tests/local-server-host-time.sh
@@ -107,7 +116,7 @@ bash tests/regression.sh
 如果已安装 shellcheck，也可以进一步检查：
 
 ```bash
-shellcheck install.sh system-hardening.sh ssh-policy.sh ping-control.sh network-acceleration.sh miscellaneous.sh local-server.sh
+shellcheck -S warning *.sh lib/*.sh platforms/*.sh tests/*.sh
 ```
 
 回归测试使用临时目录和模拟服务命令，不会修改系统 SSH、防火墙或安装软件；
@@ -116,7 +125,8 @@ shellcheck install.sh system-hardening.sh ssh-policy.sh ping-control.sh network-
 ### SSH 策略说明
 
 - 修改端口、部署公钥、密码策略、Root 策略和推荐策略会保留其他托管配置。
-- 每次变更生成独立备份；配置校验或服务重载失败时尝试回滚。
+- 每次变更生成独立备份。配置校验或服务重载失败时尝试回滚。
+- 改端口需要 `ss`（Debian / Ubuntu 的 `iproute2`，RPM 系的 `iproute`）。重载后会等待新端口实际监听，超时则尝试恢复原配置及服务。
 - 如其他 Include 文件仍声明额外 Port，修改端口会拒绝并回滚，不会偷偷保留旧监听端口。
 - 活动的 `ssh.socket` / `sshd.socket` 由 systemd 管理监听端口，本工具拒绝直接改端口，请通过控制台单独调整。
 - `sshd -T` 展示全局配置，不代表所有用户的 `Match` 条件或真实网络可达性；务必在新窗口验证登录。
@@ -184,14 +194,15 @@ APT 换源默认不选中；签名检查始终保留，不使用 `trusted=yes` �
 
 ### Fail2ban SSH 防护
 
-在基础加固中手动选择后，安装 Fail2ban、Python journal 支持与 nftables。优先读取 systemd journal，
-无可用 journal 时使用 `/var/log/auth.log` 或 `/var/log/secure`；没有认证日志则停止并说明原因。
-从 `sshd -T` 读取实际配置端口，并检查 systemd socket 的监听端口，避免只保护默认 22。
+1. **首次启用**。进入主菜单 `[1]` 基础加固，选择“Fail2ban SSH 防护”，检查待执行清单后按 `r`。安装器会安装 Fail2ban、Python journal 支持和 nftables。日志优先用 systemd journal，无法访问时改用 `/var/log/auth.log` 或 `/var/log/secure`。初次安装后会验证 jail、封禁动作的端口和日志来源，并设置开机启动。
+2. **用工具改端口**。进入主菜单 `[2] → [2]`。先放行云安全组和主机防火墙，保留原 SSH 窗口。工具确认新端口监听后会同步托管配置。恢复备份 `[6]` 和重载 SSH `[r]` 时也会核对端口。请另开窗口测试登录。
+3. **在工具外改端口**。让新监听生效，再用主菜单 `[2] → [s]` 仅同步 Fail2ban。此操作不重载 SSH，不安装包。工具没有常驻的端口监视进程。
 
-只写入 `/etc/fail2ban/jail.d/zz-sec-toolbox-sshd.local`，保留现有 `jail.local` 和其他 jail。
-应用前校验完整配置，重启后检查 SSH jail、端口与日志后端，再启用开机启动。失败恢复原托管配置
-和服务状态，已安装软件包保留；备份位于 `/var/backups/sec-toolbox/fail2ban/`。
-状态检查要求服务运行且 SSH jail 可查询，安装了可执行文件不等于已开启防护。
+**识别顺序**。优先读取活动的 `ssh.socket` 和 `sshd.socket`，其次读取 `ss -H -ltnp` 中属于 `sshd` 的 TCP 监听。无可用运行信息时，用 `sshd -T` 展开 Include、ListenAddress 和 Port。支持 IPv4、IPv6 和多个端口，数字去重排序后写入，例如 `port = 2222,3322`。无法可靠解析时停止，不猜测端口。审计会比对运行中 nftables / iptables 封禁动作的数字端口，无法确认的自定义动作可能显示未通过。
+
+**写入与恢复**。仅管理 `/etc/fail2ban/jail.d/zz-sec-toolbox-sshd.local`，保留 `jail.local` 和其他 jail。同步时保留现有封禁时间、重试次数等设置，先执行 `fail2ban-client -t`。服务运行中只重载 `sshd` jail 并回读端口。服务已停止时仅更新文件，防护仍未运行。未托管的 jail 不会被自动接管。
+
+校验或应用失败会尝试恢复原配置。通过策略中心修改端口时，同步失败也会尝试恢复修改前的 SSH 配置。备份位于 `/var/backups/sec-toolbox/fail2ban/` 和 `/root/sec_toolbox_backup/`。安装的软件包会保留。
 
 ### 智能 DNS
 
@@ -265,7 +276,7 @@ lib/platform.sh            发行版白名单和适配加载
 lib/apt.sh                 三家镜像排序、验证和回滚
 lib/apt-rewrite.awk         保留原格式的源改写
 lib/bbr.sh                 当前内核 BBR 检测与配置
-lib/fail2ban.sh            SSH 防暴力破解安装、校验和回滚
+lib/fail2ban.sh            SSH 端口探测、Fail2ban 安装、同步、校验和回滚
 platforms/debian.sh         Debian 版本、仓库和架构规则
 platforms/ubuntu.sh         Ubuntu LTS / ubuntu-ports 规则
 platforms/rhel.sh           RPM 系隔离边界，保留厂商仓库

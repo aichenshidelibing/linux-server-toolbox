@@ -39,7 +39,7 @@ rank_apt_mirrors() {
         m="$host/$APT_REPO"
         : > "$work/times"
         ok=1
-        for round in 1 2 3; do
+        for ((round=1; round<=3; round++)); do
             if t=$(mirror_time "$m/dists/$APT_CODENAME/InRelease" "$work/probe"); then
                 printf '%s\n' "$t" >> "$work/times"
             else ok=0; break; fi
@@ -102,6 +102,15 @@ validate_apt_candidate() {
         update > "$stage/validate.log" 2>&1
 }
 
+apt_replace_source() {
+    local source=$1 dest=$2 tmp
+    [ -f "$dest" ] && [ ! -L "$dest" ] || return 1
+    tmp=$(mktemp "$(dirname -- "$dest")/.sec-toolbox.XXXXXX") || return 1
+    if cp -p -- "$source" "$tmp" && mv -fT -- "$tmp" "$dest"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
+
 restore_apt_sources() {
     local backup="$1" rel failed=0
     [ -f "$backup/changed-files" ] || return 1
@@ -109,7 +118,7 @@ restore_apt_sources() {
         case "$rel" in sources.list|sources.list.d/*.list|sources.list.d/*.sources) ;; *) return 1;; esac
         [[ "$rel" != *..* ]] || return 1
         mkdir -p "$APT_ETC/$(dirname "$rel")" || return 1
-        cp -p -- "$backup/$rel" "$APT_ETC/$rel" || failed=1
+        apt_replace_source "$backup/$rel" "$APT_ETC/$rel" || failed=1
     done < "$backup/changed-files"
     [ "$failed" -eq 0 ]
 }
@@ -120,10 +129,11 @@ commit_apt_candidate() {
     chmod 700 "$APT_BACKUP_ROOT" || return 1
     backup=$(mktemp -d "$APT_BACKUP_ROOT/sources_$(date +%Y%m%d_%H%M%S).XXXXXX") || return 1
     mkdir -p "$backup/sources.list.d" || return 1
-    : > "$backup/changed-files"
+    : > "$backup/changed-files" || return 1
     for file in "$stage/etc/sources.list" "$stage"/etc/sources.list.d/*.list "$stage"/etc/sources.list.d/*.sources; do
         [ -f "$file" ] || continue
         rel=${file#"$stage/etc/"}
+        [[ "$rel" != *..* && "$rel" != *$'\n'* ]] && [ ! -L "$APT_ETC/$rel" ] || return 1
         [ -f "$APT_ETC/$rel" ] || continue
         cmp -s "$file" "$APT_ETC/$rel" && continue
         mkdir -p "$backup/$(dirname "$rel")" || return 1
@@ -132,7 +142,7 @@ commit_apt_candidate() {
     done
     while IFS= read -r rel; do
         mkdir -p "$APT_ETC/$(dirname "$rel")" || return 1
-        if ! cat "$stage/etc/$rel" > "$APT_ETC/$rel"; then
+        if ! apt_replace_source "$stage/etc/$rel" "$APT_ETC/$rel"; then
             restore_apt_sources "$backup" || ui_fail "恢复失败！请使用备份 $backup 手动恢复。"
             return 1
         fi
@@ -155,7 +165,8 @@ apt_mirror_transaction() (
     [[ "$APT_ETC" = /* && "$APT_BACKUP_ROOT" = /* ]] || return 1
     [ ! -L "$APT_ETC" ] && [ ! -L "$APT_ETC/sources.list" ] && [ ! -L "$APT_ETC/sources.list.d" ] || { ui_fail "源路径是符号链接，请手动处理。"; return 1; }
     command -v flock >/dev/null 2>&1 || { ui_fail "缺少 flock (util-linux)，无法安全锁定换源操作。"; return 1; }
-    exec 9>"$APT_ETC/.sec-toolbox-mirror.lock" || return 1
+    [ ! -L "$APT_ETC/.sec-toolbox-mirror.lock" ] && [ ! -L "$APT_BACKUP_ROOT" ] || return 1
+    exec 9>>"$APT_ETC/.sec-toolbox-mirror.lock" || return 1
     flock -n 9 || { ui_fail "已有换源操作正在运行。"; return 1; }
     work=$(mktemp -d) || return 1
     trap 'rm -rf -- "$work"' EXIT

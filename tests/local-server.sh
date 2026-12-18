@@ -174,6 +174,14 @@ elif mode=='dhcp':
 else: raise AssertionError(mode)
 PY
 }
+fixture no-newline
+mkdir -p "$LS_ETC_ROOT/network"
+printf 'iface eth0 inet dhcp\n    mtu 1500' > "$LS_ETC_ROOT/network/interfaces"
+ls_plan_ifupdown eth0 static 10.0.0.2/24 '' '' keep "$TMP/ifupdown-eof.json"
+python3 -c 'import sys,json; assert "mtu 1500\n    address 10.0.0.2/24\n" in json.load(open(sys.argv[1]))["files"][0]["content"]' "$TMP/ifupdown-eof.json"
+if ls_validate_input dns '' '' '2001:db8::1%eth0' manual 2>/dev/null; then fail 'DNS scope accepted'; fi
+echo 'PASS: unterminated interface configuration and scoped DNS inputs'
+
 fixture ifupdown
 ifupdown_fixture
 ls_plan_ifupdown eth0 static 192.168.50.20/24 192.168.50.254 '' keep "$TMP/ifupdown-static.json"
@@ -359,7 +367,7 @@ ls_exec() {
     case "$1" in
         systemd-run)
             consume_failure arm && return 1
-            local dir="${@: -1}"
+            local dir="${!#}"
             cmp "$ARM_FILE" "$ARM_ORIGINAL" || fail 'configuration modified before independent timer creation'
             if (exec 8>&- 9>&-; flock -n "$dir/lock" -c true); then fail 'transaction lock not held while timer is armed'; fi
             printf 'ARM\n' >> "$CALLS"

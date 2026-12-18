@@ -16,6 +16,33 @@ for spec in 'debian 11 debian' 'debian 12 debian' 'debian 13 debian' 'ubuntu 20.
 done
 printf 'ID=kali\nVERSION_ID=2026.1\nID_LIKE=debian\n' > "$TMP/os-release"
 if detect_platform "$TMP/os-release" 2>/dev/null; then fail 'derivative accepted'; fi
+(
+    dpkg() { echo amd64; }
+    cat > "$TMP/os-release" <<EOF
+# Some os-release records are quoted. Ignore unrelated shell syntax.
+ID='debian'
+VERSION_ID="13"
+VERSION_CODENAME=trixie
+EXTRA=\$(touch "$TMP/executed")
+EOF
+    load_platform_adapter "$ROOT" "$TMP/os-release"
+    [ ! -e "$TMP/executed" ] || fail 'executed os-release content'
+    platform_apt_policy
+    eq "$APT_CODENAME" trixie 'loaded Debian adapter'
+    printf 'ID=ubuntu\nVERSION_ID=24.04\nUBUNTU_CODENAME="noble"' > "$TMP/os-release"
+    load_platform_adapter "$ROOT" "$TMP/os-release"
+    eq "$SEC_OS_CODENAME" noble 'fallback codename without final newline'
+    platform_apt_policy
+    printf '\nVERSION_CODENAME=jammy\n' >> "$TMP/os-release"
+    load_platform_adapter "$ROOT" "$TMP/os-release"
+    if platform_apt_policy; then fail 'conflicting codename accepted'; fi
+    printf 'ID=rocky\nVERSION_ID="9.$(touch %s)"\n' "$TMP/executed" > "$TMP/os-release"
+    if detect_platform "$TMP/os-release"; then fail 'invalid release value accepted'; fi
+    [ ! -e "$TMP/executed" ] || fail 'executed version field'
+    printf 'VERSION_ID=13\n' > "$TMP/os-release"
+    if ID=debian detect_platform "$TMP/os-release" 2>/dev/null; then fail 'inherited missing ID'; fi
+)
+echo 'PASS: data-only os-release, adapter loading, codename fallback and mismatch rejection'
 source "$ROOT/platforms/ubuntu.sh"
 SEC_OS_VERSION=24.04
 dpkg() { echo arm64; }
@@ -97,6 +124,10 @@ cmp "$TMP/repeat/etc/sources.list.d/ubuntu.sources" "$APT_ETC/sources.list.d/ubu
 # Reject incompatible suite before writing live files.
 printf 'deb https://archive.ubuntu.com/ubuntu jammy main\n' > "$APT_ETC/sources.list"
 if prepare_apt_candidate "$TMP/mixed" https://mirrors.aliyun.com/ubuntu 2>/dev/null; then fail 'mixed suite accepted'; fi
+for unsafe in 'trusted=TRUE' 'allow-insecure=1' 'Allow-Weak=on'; do
+    printf 'deb [%s] https://archive.ubuntu.com/ubuntu noble main\n' "$unsafe" > "$APT_ETC/sources.list"
+    if prepare_apt_candidate "$TMP/unsafe-$unsafe" https://mirrors.aliyun.com/ubuntu 2>/dev/null; then fail "unsafe source accepted: $unsafe"; fi
+done
 # Legacy format maintains options and security source; no duplicate official entry.
 printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu noble main\ndeb http://security.ubuntu.com/ubuntu noble-security main\n' > "$APT_ETC/sources.list"
 prepare_apt_candidate "$TMP/legacy" https://mirrors.tuna.tsinghua.edu.cn/ubuntu
@@ -104,7 +135,7 @@ grep -q '^deb \[arch=amd64 signed-by=' "$TMP/legacy/etc/sources.list"
 eq "$(grep -c '^deb ' "$TMP/legacy/etc/sources.list")" 2 'no duplicated sources'
 APT_CODENAME=noble APT_ARCH=amd64
 curl() {
-    local output= argument saw_https=0 saw_https_redirect=0
+    local output="" argument saw_https=0 saw_https_redirect=0
     while [ "$#" -gt 0 ]; do
         argument=$1
         [ "$argument" = --proto ] && [ "${2:-}" = '=https' ] && saw_https=1
@@ -151,7 +182,7 @@ eq "$(wc -l < "$TMP/ranked" | tr -d ' ')" 3 'candidate count'
     }
     WGET_MODE=valid
     wget() {
-        local output= arg redirect_limit=0
+        local output="" arg redirect_limit=0
         while [ "$#" -gt 0 ]; do
             arg=$1
             [ "$arg" = --max-redirect=0 ] && redirect_limit=1
@@ -212,7 +243,7 @@ source "$ROOT/lib/bbr.sh"
     chmod +x "$TMP/bbr-sbin/sysctl" "$TMP/bbr-sbin/modprobe"
     export BBR_TEST_LOADED="$TMP/loaded-module"
     BBR_TOOL_PATH="$TMP/bbr-sbin"
-    PATH="$TMP/empty-path"
+    export PATH="$TMP/empty-path"
     eq "$(bbr_find_tool sysctl)" "$TMP/bbr-sbin/sysctl" 'sbin sysctl lookup'
     eq "$(bbr_sysctl -n net.ipv4.tcp_available_congestion_control)" 'reno cubic bbr' 'sbin sysctl invocation'
     eq "$(bbr_find_tool modprobe)" "$TMP/bbr-sbin/modprobe" 'sbin modprobe lookup'
@@ -316,7 +347,7 @@ echo 'PASS: minimal-image dependencies, Debian 12/13 exact ABI repair, Ubuntu ex
 BBR_SYSCTL_FILE="$TMP/sysctl/bbr.conf"
 BBR_BACKUP_ROOT="$TMP/bbr-backups"
 BBR_MODULE_ROOT="$TMP/no-live-modules" BBR_BOOT_ROOT="$TMP/no-live-boot" BBR_PROC_ROOT="$TMP/no-live-proc"
-SEC_PLATFORM=test
+SEC_PLATFORM="test"
 bbr_find_tool() { printf '%s\n' "$1"; }
 state_algo=cubic state_qdisc=pfifo_fast available='reno cubic' failure=0 conflict=0 container=none
 sysctl() {
@@ -346,6 +377,10 @@ if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'failed sysctl ac
 eq "$state_algo" cubic 'runtime algo rollback'
 eq "$state_qdisc" pfifo_fast 'runtime qdisc rollback'
 cmp "$TMP/old-bbr" "$BBR_SYSCTL_FILE"
+printf '# local policy\n' > "$BBR_SYSCTL_FILE"
+if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'BBR overwrote admin configuration'; fi
+grep -Fxq '# local policy' "$BBR_SYSCTL_FILE"
+cp "$TMP/old-bbr" "$BBR_SYSCTL_FILE"
 failure=0 conflict=1
 if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'conflict accepted'; fi
 eq "$state_algo" cubic 'conflict no change'

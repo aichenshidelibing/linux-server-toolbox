@@ -211,13 +211,13 @@ export NO_COLOR=1 TERM=xterm COLUMNS=80
 FORCE_TEXT_MODE=1
 detect_env
 dashboard_render >"$TMP/dashboard-wide"
-for expected in 'Linux Server Toolbox' CPU '0.10' '75%' '25%' '27%' 'Fixture Server CPU'; do
+for expected in 'Linux Server Toolbox' CPU '0.10' '75%' '25%' '27%' 'Fixture Server CPU' '70.0 GiB'; do
     contains "$TMP/dashboard-wide" "$expected" "wide dashboard missing $expected"
 done
 if grep -q $'\033' "$TMP/dashboard-wide"; then fail 'NO_COLOR output contains terminal escapes'; fi
 export COLUMNS=38
 dashboard_render >"$TMP/dashboard-narrow"
-for expected in CPU '0.10' '75%' '25%' '27%'; do
+for expected in CPU '0.10' '75%' '25%' '27%' '70.0 GiB'; do
     contains "$TMP/dashboard-narrow" "$expected" "narrow dashboard lost $expected"
 done
 if grep -q $'\033' "$TMP/dashboard-narrow"; then fail 'plain narrow output contains terminal escapes'; fi

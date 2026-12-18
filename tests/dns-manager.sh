@@ -139,7 +139,20 @@ if dns_nm_active_connection; then fail 'multiple active NetworkManager profiles 
 nmcli() { printf '%s:802-3-ethernet:%s\n' "$NM_UUID" "$NM_DEVICE"; }
 dns_nm_active_connection || fail 'single active NetworkManager profile rejected'
 eq "$DNS_NM_UUID:$DNS_NM_DEVICE" 'fixture-uuid:eth0' 'active profile selection'
+nmcli() { printf 'partial\n'; return 1; }
+if dns_nm_read "$NM_UUID" ipv6.dns >/dev/null; then fail 'failed nmcli snapshot accepted'; fi
 nmcli() { return 1; }
+printf ' DNS =  10.0.0.1\n' > "$DNS_RESOLVED_CONF"
+dns_conflict_in_file "$DNS_RESOLVED_CONF" || fail 'spaced resolver setting missed'
+DNS_PRIMARY="1.1.1.1 8.8.8.8"
+DNS_NM_DEVICE=""
+resolvectl() { printf 'Global: 11.1.1.1 8.8.8.8\nLink 2 (eth0): 1.1.1.1\n'; }
+if dns_runtime_has_candidates; then fail 'substring or unrelated link passed runtime verification'; fi
+resolvectl() { printf 'Global: 1.1.1.1 8.8.8.8\n'; }
+dns_runtime_has_candidates || fail 'exact global DNS match missed'
+resolvectl() { return 1; }
+dns_link_dns_conflict || fail 'unknown link routing accepted'
+echo 'PASS: exact resolver scope and address matching, failed snapshots and status errors'
 
 # systemd-resolved write, verification, and rollback.
 dns_resolved_conflicts() { return 1; }
@@ -178,6 +191,7 @@ NM_DNS4='10.0.0.1,10.0.0.2'; NM_I4='no'; NM_DNS6='2001:db8::1'; NM_I6='no'
 NM_MODIFY_COUNT=0
 nmcli() {
     if [ "$1" = -t ] && [ "$2" = -f ]; then printf '%s:802-3-ethernet:%s\n' "$NM_UUID" "$NM_DEVICE"; return 0; fi
+    if [ "$1 $2" = "--escape no" ]; then shift 2; fi
     if [ "$1" = -g ]; then
         case "$2" in ipv4.dns) printf '%s\n' "$NM_DNS4";; ipv4.ignore-auto-dns) printf '%s\n' "$NM_I4";; ipv6.dns) printf '%s\n' "$NM_DNS6";; ipv6.ignore-auto-dns) printf '%s\n' "$NM_I6";; *) return 1;; esac; return 0
     fi

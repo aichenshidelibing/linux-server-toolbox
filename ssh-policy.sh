@@ -22,9 +22,9 @@ GREY=$(printf '\033[90m'); CYAN=$(printf '\033[36m'); WHITE=$(printf '\033[37m')
 BOLD=$(printf '\033[1m')
 
 if [ "$USE_EMOJI" == "1" ]; then
-    I_OK="✅"; I_WARN="⚠️ "; I_FAIL="❌"; I_INFO="ℹ️ "; I_DOWN="👇"; I_STOP="🛑"; I_KEY="🔐"; I_BACK="↩️ "
+    I_OK="✅"; I_WARN="⚠️ "; I_FAIL="❌"; I_INFO="ℹ️ "; I_STOP="🛑"; I_KEY="🔐"; I_BACK="↩️ "
 else
-    I_OK="[  OK  ]"; I_WARN="[ WARN ]"; I_FAIL="[ FAIL ]"; I_INFO="[ INFO ]"; I_DOWN="[ v ]"; I_STOP="[ !!! ]"; I_KEY="[ KEY ]"; I_BACK="[BACK]"
+    I_OK="[  OK  ]"; I_WARN="[ WARN ]"; I_FAIL="[ FAIL ]"; I_INFO="[ INFO ]"; I_STOP="[ !!! ]"; I_KEY="[ KEY ]"; I_BACK="[BACK]"
 fi
 
 # --- 变量与路径 ---
@@ -45,6 +45,13 @@ ui_warn() { echo -e "${YELLOW}${I_WARN} $*${RESET}"; }
 ui_fail() { echo -e "${RED}${I_FAIL} $*${RESET}"; }
 ui_header() { echo -e "${BLUE}================================================================================${RESET}"; }
 cmd_exists() { command -v "$1" >/dev/null 2>&1; }
+
+SSH_POLICY_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+# shellcheck source=lib/fail2ban.sh
+if ! source "$SSH_POLICY_DIR/lib/fail2ban.sh" || ! declare -F fail2ban_sync_ssh_ports >/dev/null; then
+    ui_fail "请从下载中心同时更新 ssh-policy.sh 和 lib/fail2ban.sh。"
+    return 1 2>/dev/null || exit 1
+fi
 
 need_root() { [ "$(id -u)" -eq 0 ] || { ui_fail "请以 root 运行本脚本"; exit 1; }; }
 need_sshd_config() {
@@ -83,19 +90,25 @@ sshd_supports_option() {
 }
 
 get_ssh_port() {
-    local p
-    p=$(get_sshd_value Port)
-    case "$p" in
-        ''|*[!0-9]*) echo 22 ;;
-        *) echo "$p" ;;
-    esac
+    fail2ban_ssh_ports 2>/dev/null || printf '%s\n' '未知'
 }
 
 get_sshd_listen_ports() {
-    local p
-    while read -r p; do
-        case "$p" in ''|*[!0-9]*) ;; *) printf '%s\n' "$p" ;; esac
-    done < <(sshd_effective_config | awk '$1 == "port" { print $2 }')
+    local config
+    config=$(sshd_effective_config) || return 1
+    fail2ban_config_ports "$config"
+}
+
+# A successful reload may precede bind(), or leave the daemon on the old
+# port. Never accept the on-disk configuration as proof of a live change.
+wait_ssh_listener() {
+    local expected=$1 ports="" attempt
+    for ((attempt=0; attempt<20; attempt++)); do
+        ports=$(fail2ban_ss_ports) && [ "$ports" = "$expected" ] && return 0
+        sleep 0.25
+    done
+    ui_fail "未验证到预期 SSH 监听端口 $expected（当前 ${ports:-未知}）。"
+    return 1
 }
 
 port_is_in_use() {
@@ -138,7 +151,7 @@ sshd_bin() {
 sshd_test() {
     local bin err
     bin=$(sshd_bin) || { ui_fail "未找到 sshd 命令，无法校验配置。"; return 1; }
-    err=$(mktemp /tmp/sec_toolbox_sshd.XXXXXX)
+    err=$(mktemp /tmp/sec_toolbox_sshd.XXXXXX) || return 1
     if ! "$bin" -t -f "$SSHD_CONFIG" 2>"$err"; then
         ui_fail "sshd 配置校验失败："
         sed 's/^/    /' "$err"
@@ -151,6 +164,12 @@ sshd_test() {
 
 create_ssh_backup() {
     local reason="${1:-manual}" dir file
+    for file in "$BACKUP_ROOT" "$SSHD_CONFIG" "$SSHD_DROPIN_FILE" "$AUTH_KEYS" "$KEY_PATH" "${KEY_PATH}.pub"; do
+        if [ -L "$file" ] || { [ "$file" != "$BACKUP_ROOT" ] && [ -e "$file" ] && [ ! -f "$file" ]; }; then
+            ui_fail "SSH 路径为符号链接或非普通文件，已停止: $file" >&2
+            return 1
+        fi
+    done
     mkdir -p "$BACKUP_ROOT" || return 1
     chmod 700 "$BACKUP_ROOT" || return 1
     # 同一秒内的生成/部署也必须有独立快照，不能相互覆盖。
@@ -253,17 +272,19 @@ ensure_managed_policy_persists() {
     fi
 }
 
-remove_managed_block() {
-    sed -i "/^${MANAGED_BEGIN}$/,/^${MANAGED_END}$/d" "$SSHD_CONFIG" 2>/dev/null || return 1
-    rm -f "$SSHD_DROPIN_FILE" 2>/dev/null || return 1
-}
-
 append_managed_block() {
     local backup_dir="$1"
     shift
     local -a policy=()
-    local line old_key new_key key_lc found i
-    # 不完整/嵌套的标记不能交给 sed 删除，否则可能截断整份配置。
+    local line old_key new_key key_lc found i has_port=0 requested_port=""
+    for line in "$@"; do
+        read -r new_key _ <<< "$line"
+        if [ "${new_key,,}" = port ]; then
+            has_port=1
+            read -r _ requested_port <<< "$line"
+        fi
+    done
+    # 必须先拒绝不完整或嵌套的标记，以防截断配置。
     awk -v begin="$MANAGED_BEGIN" -v end="$MANAGED_END" '
         $0 == begin { if (inside || seen++) bad=1; inside=1 }
         $0 == end { if (!inside) bad=1; inside=0 }
@@ -272,42 +293,44 @@ append_managed_block() {
 
     # 保留已有托管策略，只替换本次明确修改的项目。否则“改端口”后再
     # 部署密钥会把 Port 行一起删掉，sshd 随即回退到默认 22 端口。
+    local previous
+    previous=$(awk -v begin="$MANAGED_BEGIN" -v end="$MANAGED_END" \
+        '$0 == begin { inside=1; next } $0 == end { inside=0; next } inside { print }' "$SSHD_CONFIG") || return 1
+    if [ -f "$SSHD_DROPIN_FILE" ]; then
+        local legacy
+        legacy=$(cat -- "$SSHD_DROPIN_FILE") || return 1
+        previous+=$'\n'"$legacy"
+    fi
     while IFS= read -r line || [ -n "$line" ]; do
         [ -n "$line" ] || continue
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        read -r old_key _ <<< "$line"
+        read -r old_key _ <<< "${line/=/ }"
         [ -n "$old_key" ] || continue
         key_lc=${old_key,,}
-        # 旧 drop-in 只迁移全局、单值策略；Match/Include 不能安全拼入主块。
+        # 多个 Port 会同时生效。非端口操作必须全部保留，改端口时全部替换。
+        if [ "$key_lc" = port ]; then
+            if [ "$has_port" = 0 ]; then policy+=("$line"); fi
+            continue
+        fi
         case "$key_lc" in match|include)
             ui_fail "旧托管配置包含 $old_key，拒绝自动迁移。"; return 1 ;;
         esac
         found=0
         for i in "${!policy[@]}"; do
-            read -r new_key _ <<< "${policy[$i]}"
+            read -r new_key _ <<< "${policy[$i]/=/ }"
             [ "${new_key,,}" = "$key_lc" ] && found=1
         done
         [ "$found" -eq 1 ] || policy+=("$line")
-    done < <(
-        awk -v begin="$MANAGED_BEGIN" -v end="$MANAGED_END" \
-            '$0 == begin { inside=1; next } $0 == end { inside=0; next } inside { print }' "$SSHD_CONFIG"
-        # 兼容旧版本使用的独立 drop-in，迁移时同样不能丢策略。
-        [ ! -f "$SSHD_DROPIN_FILE" ] || cat "$SSHD_DROPIN_FILE"
-    )
+    done <<< "$previous"
 
-    local has_port=0 requested_port=""
     for line in "$@"; do
         read -r new_key _ <<< "$line"
         [ -n "$new_key" ] || continue
-        key_lc=$(printf '%s' "$new_key" | tr '[:upper:]' '[:lower:]')
-        if [ "$key_lc" = "port" ]; then
-            has_port=1
-            read -r _ requested_port <<< "$line"
-        fi
+        key_lc=${new_key,,}
         found=0
         for i in "${!policy[@]}"; do
-            read -r old_key _ <<< "${policy[$i]}"
-            old_key=$(printf '%s' "$old_key" | tr '[:upper:]' '[:lower:]')
+            read -r old_key _ <<< "${policy[$i]/=/ }"
+            old_key=${old_key,,}
             if [ "$old_key" = "$key_lc" ]; then
                 policy[$i]="$line"
                 found=1
@@ -317,47 +340,28 @@ append_managed_block() {
         [ "$found" -eq 1 ] || policy+=("$line")
     done
 
-    remove_managed_block || {
-        ui_fail "无法清理旧的 SSH 托管策略。"
-        auto_rollback_on_failure "$backup_dir"
-        return 1
-    }
-
-    # Port 与其他 sshd 选项不同：多个 Port 会同时监听。首次托管端口时
-    # 移除主配置中的旧 Port，确保“修改端口”不会变成同时开放 22 和新端口。
-    if [ "$has_port" -eq 1 ]; then
-        sed -i -E '/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+/d' "$SSHD_CONFIG" || {
-            ui_fail "无法清理旧的 SSH 端口配置。"
-            auto_rollback_on_failure "$backup_dir"
-            return 1
-        }
-    fi
-
-    # 不受 Include 顺序或发行版默认 drop-in 内容影响。
+    # Build the complete replacement beside the original, preserving its
+    # metadata. Never expose a truncated or temporarily port-less config.
     local tmpconf
-    tmpconf=$(mktemp /tmp/sec_toolbox_sshd.XXXXXX) || {
-        ui_fail "无法创建临时 SSH 配置文件。"
-        auto_rollback_on_failure "$backup_dir"
-        return 1
-    }
-    {
-        echo "$MANAGED_BEGIN"
-        printf '%s\n' "${policy[@]}"
-        echo "$MANAGED_END"
-        cat "$SSHD_CONFIG"
-    } > "$tmpconf" || {
-        rm -f "$tmpconf"
-        ui_fail "无法写入临时 SSH 配置文件。"
-        auto_rollback_on_failure "$backup_dir"
-        return 1
-    }
-    if ! cat "$tmpconf" > "$SSHD_CONFIG"; then
-        rm -f "$tmpconf"
+    tmpconf=$(mktemp "${SSHD_CONFIG}.XXXXXX") || return 1
+    if ! cp -p -- "$SSHD_CONFIG" "$tmpconf" ||
+       ! printf '%s\n' "$MANAGED_BEGIN" "${policy[@]}" "$MANAGED_END" > "$tmpconf" ||
+       ! awk -v begin="$MANAGED_BEGIN" -v end="$MANAGED_END" -v port="$has_port" '
+            $0==begin { inside=1; next }
+            $0==end { inside=0; next }
+            inside { next }
+            port && tolower($0) ~ /^[[:space:]]*port([[:space:]]|=)/ { next }
+            { print }
+        ' "$SSHD_CONFIG" >> "$tmpconf" ||
+       ! mv -fT -- "$tmpconf" "$SSHD_CONFIG"; then
+        rm -f -- "$tmpconf"
         ui_fail "无法更新 $SSHD_CONFIG。"
+        return 1
+    fi
+    if ! rm -f -- "$SSHD_DROPIN_FILE"; then
         auto_rollback_on_failure "$backup_dir"
         return 1
     fi
-    rm -f "$tmpconf"
 
     if ! sshd_test; then
         auto_rollback_on_failure "$backup_dir"
@@ -365,9 +369,9 @@ append_managed_block() {
     fi
     if [ "$has_port" -eq 1 ]; then
         local ports
-        ports=$(get_sshd_listen_ports | sort -un)
+        ports=$(get_sshd_listen_ports) || ports=""
         if [ "$ports" != "$requested_port" ]; then
-            ui_fail "端口配置未唯一生效（检测到: $ports）。请检查其他 Include 中的 Port；已回滚。"
+            ui_fail "端口配置未唯一生效（检测到: $ports）。请检查 Include 和 ListenAddress；将尝试回滚。"
             auto_rollback_on_failure "$backup_dir"
             return 1
         fi
@@ -377,8 +381,12 @@ append_managed_block() {
 
 # 配置校验成功不代表服务重载成功；后者失败时也要恢复磁盘与服务状态。
 activate_ssh_policy() {
-    local backup_dir="$1"
-    if reload_ssh_safe; then return 0; fi
+    local backup_dir="$1" expected="${2:-}"
+    if reload_ssh_safe &&
+       { [ -z "$expected" ] || wait_ssh_listener "$expected"; } &&
+       fail2ban_sync_ssh_ports "$expected"; then
+        return 0
+    fi
     auto_rollback_on_failure "$backup_dir" || return 1
     reload_ssh_safe || ui_fail "旧配置已恢复，但服务仍无法启动；请通过控制台检查。"
     return 1
@@ -445,8 +453,7 @@ generate_key() {
         [ -f "$backup_dir/old_id_ed25519.pub" ] && mv "$backup_dir/old_id_ed25519.pub" "${KEY_PATH}.pub"
         return 1
     fi
-    chmod 600 "$KEY_PATH"
-    chmod 644 "${KEY_PATH}.pub"
+    chmod 600 "$KEY_PATH" && chmod 644 "${KEY_PATH}.pub" || return 1
     [ -f "${KEY_PATH}.pub" ] || { ui_fail "密钥生成失败"; return 1; }
     ui_ok "密钥生成成功"
 }
@@ -460,17 +467,34 @@ install_pubkey() {
     mkdir -p "$(dirname "$AUTH_KEYS")" || { ui_fail "无法创建密钥目录"; return 1; }
     chmod 700 "$(dirname "$AUTH_KEYS")" || return 1
     pub=$(cat "${KEY_PATH}.pub") || return 1
-    touch "$AUTH_KEYS" || { ui_fail "无法创建 $AUTH_KEYS"; return 1; }
-    if ! grep -qxF "$pub" "$AUTH_KEYS"; then
-        printf '%s\n' "$pub" >> "$AUTH_KEYS" || { ui_fail "无法写入 $AUTH_KEYS"; return 1; }
+    if [[ "$pub" == *$'\n'* ]] || ! ssh-keygen -l -f "${KEY_PATH}.pub" >/dev/null 2>&1; then
+        ui_fail "公钥无效，未修改 authorized_keys。"
+        return 1
     fi
-    chmod 600 "$AUTH_KEYS" || return 1
+    # Enable/validate first so a malformed policy cannot leave a new key
+    # authorized after a failed deployment.
     append_managed_block "$backup_dir" \
         "PubkeyAuthentication yes" \
         "PermitEmptyPasswords no" \
         "PermitUserEnvironment no" || return 1
+    if ! append_authorized_key "$pub"; then
+        auto_rollback_on_failure "$backup_dir"
+        return 1
+    fi
     activate_ssh_policy "$backup_dir" || return 1
     ui_ok "公钥部署完成，SSH 低风险策略已生效。"
+}
+
+append_authorized_key() {
+    local pub=$1
+    (umask 077; touch "$AUTH_KEYS") || { ui_fail "无法创建 $AUTH_KEYS"; return 1; }
+    if ! grep -qxF -- "$pub" "$AUTH_KEYS"; then
+        if [ -s "$AUTH_KEYS" ] && [ -n "$(tail -c 1 "$AUTH_KEYS")" ]; then
+            printf '\n' >> "$AUTH_KEYS" || return 1
+        fi
+        printf '%s\n' "$pub" >> "$AUTH_KEYS" || { ui_fail "无法写入 $AUTH_KEYS"; return 1; }
+    fi
+    chmod 600 "$AUTH_KEYS"
 }
 
 show_private_key() {
@@ -489,7 +513,7 @@ configure_ssh_port() {
     echo -e "${RED}${BOLD}${I_STOP} 修改 SSH 端口可能导致无法连接，请先放行云安全组和防火墙。${RESET}"
     echo -ne "${YELLOW}请输入新的 SSH 端口 (1-65535，留空取消): ${RESET}"
     local port backup_dir
-    read -r port
+    read -r port || return 1
     [ -z "$port" ] && { ui_warn "已取消。"; return 0; }
     [[ "$port" =~ ^[0-9]+$ ]] || { ui_fail "端口必须是数字。"; return 1; }
     [ "${#port}" -le 5 ] || { ui_fail "端口范围必须是 1-65535。"; return 1; }
@@ -500,17 +524,28 @@ configure_ssh_port() {
         ui_fail "检测到 SSH socket activation，请先通过控制台调整 socket 监听配置；本次未修改。"
         return 1
     fi
-    if [ "$(get_sshd_listen_ports | sort -un)" = "$port" ]; then
-        ui_info "SSH 已配置为端口 $port，无需修改。"
-        return 0
+    if ! cmd_exists ss; then
+        ui_fail "请先安装 iproute2（RPM 系统为 iproute），以便验证 SSH 监听端口。"
+        return 1
     fi
-    if cmd_exists ss || cmd_exists netstat; then
-        if port_is_in_use "$port"; then
-            ui_fail "端口 $port 已被占用。"
+    local configured
+    configured=$(get_sshd_listen_ports) || { ui_fail "无法读取当前 SSH 端口配置，未修改。"; return 1; }
+    if [ "$configured" = "$port" ]; then
+        if [ "$(fail2ban_ss_ports)" != "$port" ]; then
+            ui_fail "配置已指定端口 $port，但当前监听不同，请检查后用 [r] 重载。"
             return 1
         fi
-    else
-        ui_warn "未找到 ss/netstat，跳过端口占用检查。"
+        ui_info "SSH 已监听端口 $port，正在核对 Fail2ban。"
+        fail2ban_sync_ssh_ports "$port" || return 1
+        return 0
+    fi
+    if ! fail2ban_ss_ports >/dev/null; then
+        ui_fail "无法确认当前 sshd 监听状态，未修改。"
+        return 1
+    fi
+    if port_is_in_use "$port"; then
+        ui_fail "端口 $port 已被占用。"
+        return 1
     fi
     confirm_phrase "CHANGE PORT" "我已确认新端口已在云安全组/防火墙放行，继续修改？" || { ui_warn "已取消。"; return 1; }
     backup_dir=$(create_ssh_backup "change-port") || return 1
@@ -519,7 +554,7 @@ configure_ssh_port() {
         "PubkeyAuthentication yes" \
         "PermitEmptyPasswords no" \
         "PermitUserEnvironment no" || return 1
-    activate_ssh_policy "$backup_dir" || return 1
+    activate_ssh_policy "$backup_dir" "$port" || return 1
     ui_ok "SSH 端口已设置为 $port。请新开窗口测试。"
 }
 
@@ -580,7 +615,7 @@ configure_root_login() {
 
 apply_recommended_policy() {
     show_status
-    echo -e "${YELLOW}推荐策略将设置：公钥认证、禁止空密码、禁止用户环境变量、10分钟空闲检测。${RESET}"
+    echo -e "${YELLOW}推荐策略将设置：公钥认证、禁止空密码、禁止用户环境变量、每10分钟检测客户端是否响应。${RESET}"
     echo "不会自动改端口，不会自动禁止密码登录，不会完全禁止 root 登录。"
     confirm_phrase "APPLY POLICY" "确认应用推荐 SSH 基础策略？" || { ui_warn "已取消。"; return 1; }
     local backup_dir
@@ -596,12 +631,21 @@ apply_recommended_policy() {
 }
 
 rollback_latest_backup() {
-    local latest
+    local latest current expected=""
     latest=$(find "$BACKUP_ROOT" -maxdepth 1 -type d -name 'ssh_*' 2>/dev/null | sort | tail -n 1)
     [ -n "$latest" ] || { ui_warn "未找到 SSH 备份。"; return 0; }
     echo -e "${YELLOW}${I_BACK} 最近备份: $latest${RESET}"
     confirm_phrase "ROLLBACK SSH" "确认恢复最近一次 SSH 配置备份？" || { ui_warn "已取消。"; return 1; }
-    restore_ssh_backup "$latest" && reload_ssh_safe
+    current=$(create_ssh_backup "before-rollback") || return 1
+    if ! restore_ssh_backup "$latest"; then
+        auto_rollback_on_failure "$current"
+        return 1
+    fi
+    if ! systemctl is-active --quiet ssh.socket 2>/dev/null &&
+       ! systemctl is-active --quiet sshd.socket 2>/dev/null && cmd_exists ss; then
+        expected=$(get_sshd_listen_ports) || { auto_rollback_on_failure "$current"; return 1; }
+    fi
+    activate_ssh_policy "$current" "$expected"
 }
 
 key_setup_flow() {
@@ -625,7 +669,8 @@ main_menu() {
         echo " [4] Root 登录策略"
         echo " [5] 应用推荐 SSH 基础策略"
         echo " [6] 回滚最近一次 SSH 配置备份"
-        echo " [r] 重载 SSH 服务"
+        echo " [r] 重载 SSH 服务并同步托管的 Fail2ban"
+        echo " [s] 仅按当前监听端口同步托管的 Fail2ban"
         echo " [q] 返回主控台"
         ui_header
         echo -ne "${CYAN}请选择操作: ${RESET}"
@@ -640,7 +685,21 @@ main_menu() {
             4) configure_root_login ;;
             5) apply_recommended_policy ;;
             6) rollback_latest_backup ;;
-            r|R) reload_ssh_safe ;;
+            r|R)
+                if reload_ssh_safe; then
+                    if ! systemctl is-active --quiet ssh.socket 2>/dev/null &&
+                       ! systemctl is-active --quiet sshd.socket 2>/dev/null && cmd_exists ss; then
+                        local expected
+                        expected=$(get_sshd_listen_ports) && wait_ssh_listener "$expected" &&
+                            fail2ban_sync_ssh_ports "$expected"
+                    else
+                        fail2ban_sync_ssh_ports
+                    fi
+                fi ;;
+            s|S)
+                if [ -e "$F2B_CONFIG_DIR/jail.d/$F2B_MANAGED_NAME" ]; then
+                    fail2ban_sync_ssh_ports || ui_fail '同步失败，请检查 Fail2ban 配置与服务状态。'
+                else ui_warn '未找到托管配置。如需启用，请在基础加固中选择 Fail2ban SSH 防护。'; fi ;;
             q|Q) clear; exit 0 ;;
             *) ui_warn "无效选择。" ;;
         esac

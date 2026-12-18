@@ -35,6 +35,11 @@ echo 'PASS: unverified warp-go installer is unavailable'
 (
     source "$ROOT/ssh-policy.sh"
     SSHD_CONFIG="$TMP/sshd_config"
+    F2B_CONFIG_DIR="$TMP/no-fail2ban"
+    ss() {
+        [ "$*" = '-H -ltnp' ] || return 0
+        printf 'LISTEN 0 128 *:%s *:* users:(("sshd",pid=7,fd=3))\n' "$(awk 'tolower($1)=="port" {print $2;exit}' "$SSHD_CONFIG")"
+    }
     SSHD_DROPIN_DIR="$TMP/sshd_config.d"
     SSHD_DROPIN_FILE="$SSHD_DROPIN_DIR/99-sec-toolbox.conf"
     KEY_PATH="$TMP/id_ed25519"
@@ -158,7 +163,30 @@ CONFIG
     [ ! -e "$SSHD_DROPIN_FILE" ] || fail 'legacy file not migrated'
     echo 'PASS: malformed block rejected and legacy policy preserved'
 
+    reset_config
+    printf 'old-key-without-newline' > "$AUTH_KEYS"
+    generate_key >/dev/null
+    install_pubkey >/dev/null
+    grep -Fxq 'old-key-without-newline' "$AUTH_KEYS" || fail 'unterminated old key corrupted'
+    grep -Fxq "$(cat "$KEY_PATH.pub")" "$AUTH_KEYS" || fail 'new key was not on its own line'
+    echo 'PASS: key deployment preserves unterminated old key'
+
     if [ "$REAL_SSHD" = 1 ]; then
+        reset_config
+        sed -i '/^Port /d' "$SSHD_CONFIG"
+        printf 'Port 2222\nPort 3333\n' > "$SSHD_DROPIN_FILE"
+        b1=$(create_ssh_backup multiport)
+        append_managed_block "$b1" 'PubkeyAuthentication yes' >/dev/null
+        assert_eq "$(get_sshd_listen_ports)" 2222,3333 'legacy multiport migration'
+        append_managed_block "$b1" 'Port 4444' >/dev/null
+        assert_eq "$(get_sshd_listen_ports)" 4444 'replacing managed ports'
+        reset_config
+        sed -i '1i ListenAddress 127.0.0.1:2223' "$SSHD_CONFIG"
+        assert_eq "$(get_sshd_listen_ports)" 2223 'effective ListenAddress port'
+        b1=$(create_ssh_backup listenaddress)
+        if append_managed_block "$b1" 'Port 4444' >/dev/null; then fail 'ignored ListenAddress override'; fi
+        cmp "$SSHD_CONFIG" "$b1/sshd_config" || fail 'ListenAddress conflict not rolled back'
+        echo 'PASS: real sshd multiport migration and ListenAddress conflict'
         reset_config
         printf 'Port 2201\n' > "$TMP/external.conf"
         sed -i "1i Include $TMP/external.conf" "$SSHD_CONFIG"
@@ -235,6 +263,9 @@ RULES
     }
     auto_pick_mirror >/dev/null
     assert_eq "$(head -n1 "$SEC_GITHUB_ACCEL_FILE")" https://fast.example 'fastest usable mirror first'
+    add_custom_mirror <<< 'https://mirror.example/https://raw.githubusercontent.com/' >/dev/null
+    assert_eq "$(head -n1 "$SEC_GITHUB_ACCEL_FILE")" https://mirror.example/https://raw.githubusercontent.com 'custom mirror is used first'
+    if add_custom_mirror <<< 'http://mirror.example' >/dev/null; then fail 'HTTP mirror accepted'; fi
     ui_line >/dev/null
     echo 'PASS: mirror selection ordering and UI helper'
 )
@@ -257,7 +288,7 @@ RULES
     SEC_GITHUB_ACCEL_FILE="$TMP/preferred-mirrors"
     printf 'https://preferred.example/https://raw.githubusercontent.com\n' > "$SEC_GITHUB_ACCEL_FILE"
     wget() {
-        local output= url= arg https_only=0 redirect_limit=0
+        local output="" url="" arg https_only=0 redirect_limit=0
         while [ "$#" -gt 0 ]; do
             arg=$1
             [ "$arg" = --https-only ] && https_only=1

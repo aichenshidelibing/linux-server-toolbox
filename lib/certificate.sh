@@ -31,6 +31,7 @@ certificate_validate_domain() {
     [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
     [[ "$domain" != *..* ]] || return 1
     local label
+    local -a labels
     IFS=. read -ra labels <<< "$domain"
     for label in "${labels[@]}"; do
         [ "${#label}" -le 63 ] || return 1
@@ -45,7 +46,10 @@ certificate_domain_path() {
 
 certificate_port80_free() {
     local listeners
-    listeners=$(ss -H -ltn 'sport = :80' 2>/dev/null || true)
+    listeners=$(ss -H -ltn 'sport = :80' 2>/dev/null) || {
+        ui_fail '无法查询 TCP 80 监听状态，已停止。'
+        return 1
+    }
     if [ -n "$listeners" ]; then
         ui_fail 'TCP 80 已被监听；standalone HTTP-01 不会停止或覆盖现有 Web 服务。'
         printf '%s\n' "$listeners" >&2
@@ -123,6 +127,7 @@ certificate_valid_secret() {
 
 certificate_install_acme() {
     local work script version_line
+    [ ! -L "$CERT_ACME_HOME" ] && [ ! -L "$CERT_ACME_HOME/acme.sh" ] || return 1
     if [ -e "$CERT_ACME_HOME" ]; then
         [ -d "$CERT_ACME_HOME" ] && [ -x "$CERT_ACME_HOME/acme.sh" ] || {
             ui_fail "ACME 目录已存在但不是本工具可复用的安装，为防止覆盖已停止：$CERT_ACME_HOME"
@@ -144,11 +149,11 @@ certificate_install_acme() {
     fi
     version_line=$(grep -m1 -E '^VER=' "$script" 2>/dev/null || true)
     case "$version_line" in
-        "VER=$CERT_ACME_VERSION"|"VER='$CERT_ACME_VERSION'"|"VER="$CERT_ACME_VERSION"") ;;
+        "VER=$CERT_ACME_VERSION"|"VER='$CERT_ACME_VERSION'"|"VER=\"$CERT_ACME_VERSION\"") ;;
         *) rm -rf -- "$work"; ui_fail 'acme.sh 版本校验失败。'; return 1 ;;
     esac
-    chmod 700 "$script"
-    mkdir -p -m 0755 -- "$(dirname -- "$CERT_ACME_HOME")" || { rm -rf -- "$work"; return 1; }
+    chmod 700 "$script" || { rm -rf -- "$work"; return 1; }
+    mkdir -p -- "$(dirname -- "$CERT_ACME_HOME")" || { rm -rf -- "$work"; return 1; }
     mkdir -m 700 "$CERT_ACME_HOME" || { rm -rf -- "$work"; return 1; }
     if ! bash "$script" --install --home "$CERT_ACME_HOME" --no-cron --no-profile; then
         rm -rf -- "$CERT_ACME_HOME" "$work"
@@ -180,7 +185,7 @@ certificate_write_systemd_units() {
     [ ! -e "$service_path" ] && [ ! -L "$service_path" ] && [ ! -e "$timer_path" ] && [ ! -L "$timer_path" ] || { ui_fail '续期服务或定时器已存在，为防止覆盖已停止。'; return 1; }
     tmp_service=$(mktemp "$CERT_SYSTEMD_DIR/.sec-toolbox-acme-service.XXXXXX") || return 1
     tmp_timer=$(mktemp "$CERT_SYSTEMD_DIR/.sec-toolbox-acme-timer.XXXXXX") || { rm -f -- "$tmp_service"; return 1; }
-    cat > "$tmp_service" <<UNIT
+    cat > "$tmp_service" <<UNIT || { rm -f -- "$tmp_service" "$tmp_timer"; return 1; }
 [Unit]
 Description=Security Toolbox ACME certificate renewal
 After=network-online.target
@@ -190,7 +195,7 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=$acme --cron --home $CERT_ACME_HOME --config-home $CERT_ACME_HOME
 UNIT
-    cat > "$tmp_timer" <<UNIT
+    cat > "$tmp_timer" <<UNIT || { rm -f -- "$tmp_service" "$tmp_timer"; return 1; }
 [Unit]
 Description=Security Toolbox ACME certificate renewal timer
 
@@ -244,7 +249,7 @@ certificate_issue() (
         2) CERT_CA=litessl;;
         *) ui_warn '已取消。'; return 1;;
     esac
-    CERT_EAB_KID= CERT_EAB_HMAC=
+    CERT_EAB_KID='' CERT_EAB_HMAC=''
     if [ "$CERT_CA" = litessl ]; then
         read -rp 'LiteSSL EAB KID（不会显示在日志中）: ' CERT_EAB_KID || return 1
         read -rsp 'LiteSSL EAB HMAC（输入不回显）: ' CERT_EAB_HMAC || return 1
@@ -264,8 +269,13 @@ certificate_issue() (
     fi
     mkdir -p -- "$(dirname -- "$CERT_LOCK")" || return 1
     lock=$CERT_LOCK
-    exec 8>"$lock" || return 1
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+        ui_fail '证书锁文件类型异常，未修改。'
+        return 1
+    fi
+    exec 8>>"$lock" || return 1
     flock -n 8 || { ui_fail '另一个证书操作正在进行。'; return 1; }
+    [ ! -L "$CERT_ROOT" ] && [ ! -e "$cert_dir" ] && [ ! -L "$cert_dir" ] || return 1
     certificate_install_acme || return 1
     certificate_acme_args || return 1
     ui_info '开始通过 standalone HTTP-01 申请；请确保云防火墙和 NAT 已放行 TCP 80。'
@@ -280,7 +290,7 @@ certificate_issue() (
         unset CERT_EAB_KID CERT_EAB_HMAC CERT_ACME_REG_ARGS
     fi
     "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" --issue --standalone -d "$domain" || { ui_fail '证书申请失败；未创建目标证书目录。'; return 1; }
-    mkdir -p -m 0755 -- "$CERT_ROOT" || return 1
+    mkdir -p -- "$CERT_ROOT" || return 1
     mkdir -m 700 "$cert_dir" || return 1
     if ! "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" --install-cert -d "$domain" \
         --key-file "$cert_dir/privkey.pem" --fullchain-file "$cert_dir/fullchain.pem" \

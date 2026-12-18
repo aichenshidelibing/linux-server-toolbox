@@ -35,8 +35,8 @@ fi
 # ------------------------------------
 
 # --- 变量与数据 ---
-REPORT="/root/security_audit_report.txt"
-declare -a IDS TITLES PROS RISKS STATUS SELECTED
+PING_SYSCTL_FILE="/etc/sysctl.d/99-disable-ping.conf"
+declare -a TITLES PROS RISKS STATUS SELECTED
 COUNT=0
 MSG=""
 FW_TYPE="none"
@@ -89,7 +89,7 @@ iptables_ping_owned_rule_exists() {
 }
 
 apply_iptables_block() {
-    iptables_ping_rule_exists && return 0
+    if iptables_ping_owned_rule_exists || iptables_ping_rule_exists; then return 0; fi
     iptables -I INPUT -p icmp --icmp-type echo-request \
         -m comment --comment "$IPTABLES_PING_COMMENT" -j DROP
 }
@@ -97,6 +97,7 @@ apply_iptables_block() {
 apply_iptables_allow() {
     while iptables -D INPUT -p icmp --icmp-type echo-request -m comment \
         --comment "$IPTABLES_PING_COMMENT" -j DROP 2>/dev/null; do :; done
+    if iptables_ping_owned_rule_exists; then return 1; fi
     if iptables_ping_rule_exists; then
         ui_warn '发现未带本工具标记的 iptables Ping 规则，已保留；请在原规则管理工具中处理。'
     fi
@@ -148,7 +149,7 @@ apply_nft_allow() {
 UFW_RULES="/etc/ufw/before.rules"
 apply_ufw_ping() {
     local mode="$1" tmp backup
-    [ -f "$UFW_RULES" ] || return 1
+    [ -f "$UFW_RULES" ] && [ ! -L "$UFW_RULES" ] || return 1
     tmp=$(mktemp) || return 1
     backup=$(mktemp) || { rm -f "$tmp"; return 1; }
     cp -p "$UFW_RULES" "$backup" || { rm -f "$tmp" "$backup"; return 1; }
@@ -190,27 +191,29 @@ apply_ufw_ping() {
 
 add_item() {
     COUNT=$((COUNT+1))
-    IDS[$COUNT]=$COUNT
     TITLES[$COUNT]="$1"
     PROS[$COUNT]="$2"
     RISKS[$COUNT]="$3"
     
     # 真实状态检测
-    if eval "$4"; then STATUS[$COUNT]="BLOCKED"; else STATUS[$COUNT]="ALLOWED"; fi
+    if "$4"; then STATUS[$COUNT]="BLOCKED"; else STATUS[$COUNT]="ALLOWED"; fi
     # 未翻转的项目保持现状，不能在重新审计后默认变成“放行”。
     if [ "${STATUS[$COUNT]}" = "BLOCKED" ]; then SELECTED[$COUNT]="TRUE"; else SELECTED[$COUNT]="FALSE"; fi
 }
+
+ping_kernel_blocked() { [ "$(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null)" = 1 ]; }
+ping_firewalld_blocked() { firewall-cmd --query-icmp-block=echo-request >/dev/null 2>&1; }
 
 audit_all() {
     COUNT=0
     # [1] 内核层 Sysctl
     add_item "内核层禁 Ping (仅IPv4)" "底层屏蔽，极低资源占用" "无法屏蔽 IPv6" \
-        "sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null | grep -q '1'"
+        ping_kernel_blocked
 
     # [2] 防火墙层
     local fw_cmd="false"
     case "$FW_TYPE" in
-        firewalld) fw_cmd="firewall-cmd --query-icmp-block=echo-request >/dev/null 2>&1" ;;
+        firewalld) fw_cmd=ping_firewalld_blocked ;;
         ufw)       fw_cmd="ufw_ping_rule_exists" ;;
         iptables)  fw_cmd="iptables_ping_rule_exists" ;;
         nftables)  fw_cmd="nft_rule_exists_v4" ;;
@@ -221,10 +224,43 @@ audit_all() {
     add_item "防火墙禁 Ping" "阻断 Echo 请求；IPv6 支持取决于后端" "$fw_risk" "$fw_cmd"
 }
 
+# Keep the legacy single-line file compatible. Never remove a file that
+# contains administrator settings, and never reload unrelated sysctls.
+apply_ping_kernel() {
+    local desired=$1 key=net.ipv4.icmp_echo_ignore_all previous tmp file=$PING_SYSCTL_FILE
+    [ ! -L "$file" ] || return 1
+    if [ -e "$file" ] && { [ ! -f "$file" ] ||
+        ! printf '%s = 1\n' "$key" | cmp -s - "$file"; }; then
+        ui_fail "$file 含其他设置，未修改。"
+        return 1
+    fi
+    previous=$(sysctl -n "$key" 2>/dev/null) || return 1
+    [[ "$previous" =~ ^[01]$ && "$desired" =~ ^[01]$ ]] || return 1
+    if ! sysctl -w "$key=$desired" >/dev/null 2>&1 ||
+       [ "$(sysctl -n "$key" 2>/dev/null)" != "$desired" ]; then
+        sysctl -w "$key=$previous" >/dev/null 2>&1 || ui_fail '无法恢复原 Ping 状态。'
+        return 1
+    fi
+    if [ "$desired" = 0 ]; then
+        rm -f -- "$file" && return 0
+    elif [ -e "$file" ]; then
+        return 0
+    elif tmp=$(mktemp "${file}.XXXXXX"); then
+        if printf '%s = 1\n' "$key" > "$tmp" && chmod 644 "$tmp" && ln -- "$tmp" "$file"; then
+            rm -f -- "$tmp"
+            return 0
+        fi
+        rm -f -- "$tmp"
+    fi
+    sysctl -w "$key=$previous" >/dev/null 2>&1 || ui_fail '无法恢复原 Ping 状态。'
+    return 1
+}
+
 # --- 3. 执行应用逻辑 ---
 apply_action() {
     local id=$1
     local title="${TITLES[$id]}"
+    case "${STATUS[$id]}:${SELECTED[$id]}" in BLOCKED:TRUE|ALLOWED:FALSE) return 0;; esac
     if [[ "$title" == *"防火墙"* && "$FW_TYPE" == none ]]; then
         if [ "${SELECTED[$id]}" = "TRUE" ]; then ui_fail "未找到可用防火墙。"; return 1; fi
         return 0
@@ -235,9 +271,7 @@ apply_action() {
         echo -e "   ${CYAN}>> 执行: ${I_LOCK} 禁用 Ping ($title)...${RESET}"
         case "$title" in
             *"内核层"*)
-                echo "net.ipv4.icmp_echo_ignore_all = 1" > /etc/sysctl.d/99-disable-ping.conf
-                [ "$?" -eq 0 ] || return 1
-                sysctl --system >/dev/null 2>&1 ;;
+                apply_ping_kernel 1 ;;
             *"防火墙"*)
                 case "$FW_TYPE" in
                     firewalld) firewall-cmd --add-icmp-block=echo-request --permanent >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 ;;
@@ -252,7 +286,7 @@ apply_action() {
         # === 执行恢复 (Allow) ===
         echo -e "   ${CYAN}>> 执行: ${I_UNLOCK} 恢复 Ping ($title)...${RESET}"
         case "$title" in
-            *"内核层"*) rm -f /etc/sysctl.d/99-disable-ping.conf; sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null 2>&1 ;;
+            *"内核层"*) apply_ping_kernel 0 ;;
             *"防火墙"*)
                 case "$FW_TYPE" in
                     firewalld) firewall-cmd --remove-icmp-block=echo-request --permanent >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 ;;
@@ -291,8 +325,8 @@ while true; do
         
         printf "${GREY}%2d.${RESET}  %b  %b%s${RESET}\n" "$i" "$SEL_ICON" "$WHITE" "${TITLES[$i]}"
         printf "     ├─ 当前: %b   ${GREY}|${RESET} 优点: ${CYAN}%s${RESET}\n" "$S_TXT" "${PROS[$i]}"
-        printf "     └─ 目标: ${YELLOW}%s${RESET}\n" "$ACTION_TXT"
-        echo "" 
+        printf "     ├─ 目标: ${YELLOW}%s${RESET}\n" "$ACTION_TXT"
+        printf "     └─ 风险: %s\n\n" "${RISKS[i]}"
     done
     
     echo "${BLUE}================================================================================${RESET}"

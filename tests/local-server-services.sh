@@ -95,7 +95,7 @@ if ls_service_select <<<1 >/dev/null 2>&1; then fail 'failed list operation prod
 rm "$FLAGS/list-failed"
 echo 'PASS: installed services use validated numbered selection; path, template, injection and EOF rejected'
 
-for unit in ssh.service sshd.service network.service networking.service NetworkManager.service systemd-networkd.service ufw.service nftables.service firewalld.service docker.service containerd.service remote-fs.service nfs-server.service smb.service systemd-logind.service dbus.service openvpn-client.service tailscaled.service; do
+for unit in ssh.service sshd.service network.service networking.service NetworkManager.service systemd-networkd.service ufw.service fail2ban.service nftables.service firewalld.service docker.service containerd.service remote-fs.service nfs-server.service smb.service systemd-logind.service dbus.service openvpn-client.service tailscaled.service; do
     ls_service_critical "$unit" || fail "critical service not guarded: $unit"
 done
 if ls_service_critical demo.service; then fail 'ordinary service considered critical'; fi

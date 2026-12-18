@@ -206,8 +206,10 @@ PY
 # Return one active non-loopback connection UUID. UUIDs are used instead of
 # names because connection names may contain colons and shell metacharacters.
 dns_nm_active_connection() {
+    local uuid type dev count=0 listing
+    DNS_NM_UUID="" DNS_NM_DEVICE=""
     command -v nmcli >/dev/null 2>&1 || return 1
-    local uuid type dev count=0
+    listing=$(nmcli -t -f UUID,TYPE,DEVICE connection show --active 2>/dev/null) || return 1
     while IFS=: read -r uuid type dev; do
         [ -n "$uuid" ] || continue
         [ -n "$dev" ] || continue
@@ -218,7 +220,7 @@ dns_nm_active_connection() {
                 DNS_NM_DEVICE="$dev"
                 ;;
         esac
-    done < <(nmcli -t -f UUID,TYPE,DEVICE connection show --active 2>/dev/null)
+    done <<< "$listing"
     [ "$count" -eq 1 ] && return 0
     DNS_NM_UUID=""
     DNS_NM_DEVICE=""
@@ -228,7 +230,7 @@ dns_nm_active_connection() {
 dns_conflict_in_file() {
     local file="$1"
     [ -f "$file" ] || return 1
-    grep -qE '^[[:space:]]*(DNS|FallbackDNS|Domains)=[^[:space:]]' "$file"
+    grep -qE '^[[:space:]]*(DNS|FallbackDNS|Domains)[[:space:]]*=[[:space:]]*[^[:space:]]' "$file"
 }
 
 dns_resolved_conflicts() {
@@ -265,7 +267,11 @@ dns_ownership_check() {
 
 dns_nm_read() {
     local uuid="$1" field="$2" value
-    value=$(nmcli -g "$field" connection show uuid "$uuid" 2>/dev/null | head -n1) || return 1
+    # Terse mode escapes IPv6 colons unless explicitly disabled. Never
+    # accept a partial snapshot when nmcli failed or returned several rows.
+    value=$(nmcli --escape no -g "$field" connection show uuid "$uuid" 2>/dev/null) || return 1
+    [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || return 1
+    case "$field" in *.ignore-auto-dns) [[ "$value" = yes || "$value" = no ]] || return 1;; esac
     [ "$value" != '--' ] || value=""
     printf '%s\n' "$value"
 }
@@ -292,6 +298,7 @@ dns_nm_reactivate() {
 
 dns_nm_save_backup() {
     local uuid="$1" old4="$2" old4ignore="$3" old6="$4" old6ignore="$5" stamp backup_dir
+    [ ! -L "$DNS_BACKUP_ROOT" ] || return 1
     mkdir -p -- "$DNS_BACKUP_ROOT" || return 1
     chmod 0700 "$DNS_BACKUP_ROOT" || return 1
     stamp=$(date -u +%Y%m%dT%H%M%SZ) || return 1
@@ -315,7 +322,7 @@ apply_dns_region_nm() {
         ui_warn 'NetworkManager DNS 验证失败，正在恢复原配置。'
         dns_nm_restore "$DNS_NM_UUID" "$old4" "$old4ignore" "$old6" "$old6ignore" >/dev/null 2>&1 ||
             ui_fail 'NetworkManager DNS 回滚失败，请检查连接配置。'
-        dns_nm_reactivate >/dev/null 2>&1 || true
+        dns_nm_reactivate >/dev/null 2>&1 || ui_fail "恢复后的连接未能重新激活，请检查 $DNS_NM_BACKUP_DIR。"
         return 1
     fi
     ui_ok "DNS 已通过 NetworkManager 配置为 ${region} 候选并验证成功，原配置备份保存在 $DNS_NM_BACKUP_DIR。"
@@ -326,7 +333,9 @@ dns_link_dns_conflict() {
     # default-route DNS, including DHCP-provided servers. Refuse only when a
     # link already has its own ~. route, which would make both server sets
     # equally specific. More specific split-DNS domains remain available.
-    resolvectl status 2>/dev/null | awk '
+    local listing
+    listing=$(LC_ALL=C resolvectl status 2>/dev/null) && [ -n "$listing" ] || return 0
+    awk '
         /^Link [0-9]+ / { in_link = 1; next }
         /^[^[:space:]]/ { in_link = 0 }
         in_link && /^[[:space:]]*DNS Domain:/ {
@@ -335,14 +344,14 @@ dns_link_dns_conflict() {
             for (i = 1; i <= count; i++) if (domains[i] == "~.") found = 1
         }
         END { exit !found }
-    '
+    ' <<< "$listing"
 }
 
 dns_atomic_write() {
     local file="$1" tmp
     mkdir -p -- "$(dirname -- "$file")" || return 1
     tmp=$(mktemp "${file}.XXXXXX") || return 1
-    cat > "$tmp" <<EOF
+    cat > "$tmp" <<EOF || { rm -f -- "$tmp"; return 1; }
 # Managed by Security Toolbox dns-manager.sh
 [Resolve]
 DNS=$DNS_PRIMARY $DNS_IPV6_PRIMARY
@@ -370,10 +379,11 @@ dns_runtime_has_candidates() {
     if [ -n "${DNS_NM_DEVICE:-}" ]; then
         output=$(resolvectl dns "$DNS_NM_DEVICE" 2>/dev/null) || return 1
     else
-        output=$(resolvectl dns 2>/dev/null) || return 1
+        output=$(LC_ALL=C resolvectl dns 2>/dev/null) || return 1
+        output=$(awk '/^Global:/ {print}' <<< "$output")
     fi
     for current in $DNS_PRIMARY; do
-        printf '%s\n' "$output" | grep -Fq -- "$current" || return 1
+        awk -v ip="$current" '{for(i=1;i<=NF;i++) if($i==ip) ok=1} END {exit !ok}' <<< "$output" || return 1
     done
 }
 
@@ -397,7 +407,7 @@ apply_dns_region() {
         apply_dns_region_nm "$region"
         return $?
     fi
-    if [ -L "$DNS_DROPIN" ]; then
+    if [ -L "$DNS_DROPIN" ] || [ -L "$DNS_RESOLVED_CONF_DIR" ]; then
         ui_fail 'DNS drop-in 是符号链接，拒绝覆盖。'
         return 1
     fi
@@ -413,6 +423,7 @@ apply_dns_region() {
         ui_fail '检测到网卡级 DNS 配置，拒绝覆盖网络管理器提供的解析器。'
         return 1
     fi
+    [ ! -L "$DNS_BACKUP_ROOT" ] || return 1
     mkdir -p -- "$DNS_BACKUP_ROOT" || return 1
     chmod 0700 "$DNS_BACKUP_ROOT" || return 1
     stamp=$(date -u +%Y%m%dT%H%M%SZ) || return 1

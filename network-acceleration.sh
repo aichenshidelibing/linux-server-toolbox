@@ -9,12 +9,11 @@ export UCF_FORCE_CONFFOLD=1
 trap 'echo -e "\n\033[33m[用户强制终止]\033[0m"; exit 1' INT
 
 [ "${USE_EMOJI:-}" == "" ] && { [[ "${LANG:-}" =~ "UTF-8" ]] && USE_EMOJI="1" || USE_EMOJI="0"; }
-RED=$(printf '\033[31m'); GREEN=$(printf '\033[32m'); YELLOW=$(printf '\033[33m'); BLUE=$(printf '\033[34m')
+RED=$(printf '\033[31m'); GREEN=$(printf '\033[32m'); YELLOW=$(printf '\033[33m')
 CYAN=$(printf '\033[36m'); GREY=$(printf '\033[90m'); RESET=$(printf '\033[0m'); BOLD=$(printf '\033[1m')
 I_OK=$([ "$USE_EMOJI" == "1" ] && echo "✓" || echo "[OK]")
 I_FAIL=$([ "$USE_EMOJI" == "1" ] && echo "✗" || echo "[FAIL]")
 I_INFO=$([ "$USE_EMOJI" == "1" ] && echo "»" || echo "[i]")
-I_FIX=$([ "$USE_EMOJI" == "1" ] && echo "→" || echo "[FIX]")
 
 ui_line() { echo -e "${GREY}--------------------------------------------------------------------------------${RESET}"; }
 
@@ -36,19 +35,21 @@ SEC_GITHUB_MIRRORS_DEFAULT=(
 )
 
 write_mirror_list() {
-    mkdir -p "$SEC_GITHUB_ACCEL_DIR" || return 1
-    : > "$SEC_GITHUB_ACCEL_FILE" || return 1
-    local mirror
-    for mirror in "${SEC_GITHUB_MIRRORS_DEFAULT[@]}"; do
-        echo "$mirror" >> "$SEC_GITHUB_ACCEL_FILE" || return 1
-    done
-    chmod 0644 "$SEC_GITHUB_ACCEL_FILE"
+    local tmp
+    [ ! -L "$SEC_GITHUB_ACCEL_DIR" ] && [ ! -L "$SEC_GITHUB_ACCEL_FILE" ] || return 1
+    mkdir -p -- "$SEC_GITHUB_ACCEL_DIR" || return 1
+    tmp=$(mktemp "${SEC_GITHUB_ACCEL_FILE}.XXXXXX") || return 1
+    if ! printf '%s\n' "${SEC_GITHUB_MIRRORS_DEFAULT[@]}" > "$tmp" ||
+       ! chmod 0644 "$tmp" || ! mv -fT -- "$tmp" "$SEC_GITHUB_ACCEL_FILE"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 }
 
 show_mirrors() {
     ui_info "当前 GitHub 加速源 (${SEC_GITHUB_ACCEL_FILE}):"
     if [ ! -f "$SEC_GITHUB_ACCEL_FILE" ]; then
-        ui_warn "未配置；将使用内置默认列表。"
+        ui_warn "未配置；安装器直接访问 GitHub。可选加速源如下。"
         local m
         for m in "${SEC_GITHUB_MIRRORS_DEFAULT[@]}"; do echo "  - $m"; done
     else
@@ -113,11 +114,22 @@ auto_pick_mirror() {
 
 add_custom_mirror() {
     local m
-    read -rp "请输入镜像 URL (例如 https://gh-proxy.org/https://raw.githubusercontent.com): " m
+    local -a SEC_GITHUB_MIRRORS_DEFAULT=()
+    read -rp "请输入镜像 URL (例如 https://gh-proxy.org/https://raw.githubusercontent.com): " m || return 1
     [ -z "$m" ] && { ui_warn "已取消。"; return 1; }
-    mkdir -p "$SEC_GITHUB_ACCEL_DIR"
-    echo "$m" >> "$SEC_GITHUB_ACCEL_FILE"
-    ui_ok "已追加: $m"
+    [[ "$m" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/[a-zA-Z0-9./:_-]*)?$ ]] || {
+        ui_fail '只接受不含凭据和查询参数的 HTTPS 加速源。'; return 1
+    }
+    SEC_GITHUB_MIRRORS_DEFAULT=("${m%/}")
+    if [ -e "$SEC_GITHUB_ACCEL_FILE" ]; then
+        [ -f "$SEC_GITHUB_ACCEL_FILE" ] && [ ! -L "$SEC_GITHUB_ACCEL_FILE" ] || return 1
+        local previous
+        while IFS= read -r previous || [ -n "$previous" ]; do
+            [ -z "$previous" ] || [ "${previous%/}" = "${m%/}" ] || SEC_GITHUB_MIRRORS_DEFAULT+=("$previous")
+        done < "$SEC_GITHUB_ACCEL_FILE"
+    fi
+    write_mirror_list || return 1
+    ui_ok "已设为首选加速源: $m"
 }
 
 WARP_BIN=""
@@ -144,6 +156,10 @@ warp_install_official() (
     local codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
     [[ "$codename" =~ ^[a-z][a-z0-9-]*$ ]] || { ui_fail "无法识别发行版代号。"; return 1; }
     local keyring="/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg" tmp
+    local repo=/etc/apt/sources.list.d/cloudflare-client.list keep=0
+    if [ -e "$repo" ] || [ -L "$repo" ] || [ -e "$keyring" ] || [ -L "$keyring" ]; then
+        ui_fail "已存在 Cloudflare 仓库或密钥，请先核对，未覆盖。"; return 1
+    fi
     tmp=$(mktemp -d) || return 1
     trap 'rm -rf -- "$tmp"' EXIT
     if command -v curl >/dev/null 2>&1; then
@@ -156,10 +172,13 @@ warp_install_official() (
     fi
     # 官方下载是 ASCII armor，必须转换后才能作为 .gpg keyring 使用。
     gpg --batch --yes --dearmor --output "$tmp/keyring.gpg" "$tmp/pubkey" || return 1
+    trap 'if [ "$keep" = 0 ]; then rm -f -- "$repo" "$keyring"; fi; rm -rf -- "$tmp"' EXIT
     install -m 0644 "$tmp/keyring.gpg" "$keyring" || return 1
     printf 'deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s main\n' "$keyring" "$codename" \
-        > /etc/apt/sources.list.d/cloudflare-client.list || return 1
-    apt-get update -o Acquire::Retries=2 && apt-get install -y cloudflare-warp || {
+        > "$repo" || return 1
+    apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=2 || return 1
+    keep=1
+    apt-get install -y --no-remove cloudflare-warp || {
         ui_fail "官方 WARP 安装失败，请检查该发行版代号是否受支持。"
         return 1
     }
@@ -186,7 +205,7 @@ warp_status() {
     if detect_warp; then
         ui_info "客户端: $WARP_BIN"
         case "$WARP_BIN" in
-            *warp-cli*) warp-cli status 2>/dev/null | head -n 5 || ui_warn "无法读取状态。" ;;
+            *warp-cli*) (set -o pipefail; "$WARP_BIN" status 2>/dev/null | sed -n '1,5p') || ui_warn "无法读取状态。" ;;
             *warp-go)   ui_info "warp-go 运行后由用户自管。" ;;
         esac
     else
@@ -200,9 +219,10 @@ while true; do
     clear
     echo -e "${BOLD}${CYAN}WARP + GitHub 加速源 自动配置中心${RESET}"
     ui_line
+    ui_warn "加速源能改变下载的脚本内容。请只选用你信任的服务。"
     echo " [1] 配置 GitHub 加速源 (默认列表)"
     echo " [2] 自动测速并写入加速源"
-    echo " [3] 追加自定义加速源"
+    echo " [3] 设置首选自定义加速源"
     echo " [4] 查看当前加速源"
     echo " [5] 安装 WARP 官方客户端"
     echo " [6] 查看 WARP 状态"

@@ -9,7 +9,8 @@ assert_eq() { [ "$1" = "$2" ] || fail "expected [$2], got [$1]"; }
 set +e
 source "$ROOT/system-hardening.sh"
 set -e
-trap - EXIT INT
+trap - INT
+trap 'rm -rf -- "$TMP"' EXIT
 SYSCTL_DIR="$TMP/sysctl.d"
 mkdir -p "$SYSCTL_DIR"
 SYSCTL_DROPIN="$SYSCTL_DIR/99zz-sec-toolbox.conf"
@@ -63,6 +64,30 @@ FAIL_NEXT_WRITE=1
 if sysctl_persist_set net.ipv4.tcp_syncookies 1 >/dev/null 2>&1; then fail 'write failure accepted'; fi
 [ ! -e "$SYSCTL_DROPIN" ] || fail 'failed write left new drop-in'
 echo 'PASS: mismatch and write failures roll back; unmarked files protected'
+(
+    ssh_config=$'pubkeyauthentication yes\npermitemptypasswords no\nbanner none'
+    add_item test '' '' FALSE audit_ssh_setting pubkeyauthentication yes
+    assert_eq "${STATUS[1]}:${SELECTED[1]}" PASS:FALSE
+    add_item test '' '' FALSE audit_ssh_setting banner banner
+    assert_eq "${STATUS[2]}:${SELECTED[2]}" FAIL:TRUE
+    add_item test '' '' TRUE false
+    assert_eq "${STATUS[3]}:${SELECTED[3]}" FAIL:FALSE
+    cfg="$TMP/journald.conf"
+    printf '[Journal]\nSystemMaxUse = 100M\nStorage=persistent\n' > "$cfg"
+    systemctl() { return 0; }
+    set_journal_limit "$cfg"
+    cp "$cfg" "$TMP/journal-before"
+    set_journal_limit "$cfg"
+    cmp "$cfg" "$TMP/journal-before"
+    grep -Fxq 'Storage=persistent' "$cfg"
+    grep -Fxq 'SystemMaxUse=500M' "$cfg"
+    printf '[Journal]\nSystemMaxUse=150M\n' > "$cfg"
+    systemctl() { return 1; }
+    if set_journal_limit "$cfg" >/dev/null; then fail 'failed journal restart accepted'; fi
+    grep -Fxq 'SystemMaxUse=150M' "$cfg"
+)
+echo 'PASS: audit selection, effective SSH settings and journal idempotence/rollback'
+
 ACTIVE_CLOCK=
 systemctl() { [ "$1" = is-active ] && [ "$2" = --quiet ] && [ "$3" = "$ACTIVE_CLOCK" ]; }
 if chrony_is_active; then fail 'inactive clock reported active'; fi

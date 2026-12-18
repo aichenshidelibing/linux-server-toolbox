@@ -17,7 +17,7 @@ export USE_EMOJI=0 SEC_TOOLBOX_VERSION=4.5.0
     cmd_exists() { [ "$1" = wget ]; }
     RESPONSE=valid
     wget() {
-        local output= url= arg https_only=0 redirect_limit=0
+        local output="" url="" arg https_only=0 redirect_limit=0
         while [ "$#" -gt 0 ]; do
             arg=$1
             [ "$arg" = --https-only ] && https_only=1
@@ -36,7 +36,7 @@ export USE_EMOJI=0 SEC_TOOLBOX_VERSION=4.5.0
     }
     download_module local-server.sh >/dev/null
     eq "$(wc -l < "$TMP/urls" | tr -d ' ')" 1 'standalone module has one download'
-    eq "$(cat "$TMP/urls")" 'https://gh-proxy.org/https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main/local-server.sh' 'local server repository URL'
+    eq "$(cat "$TMP/urls")" 'https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main/local-server.sh' 'local server repository URL'
     [ -x local-server.sh ] || fail 'local server download is not executable'
     [ ! -d lib ] || fail 'standalone module downloaded libraries'
     cp local-server.sh "$TMP/installed-local-server"

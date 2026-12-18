@@ -58,16 +58,23 @@ docker_conflicts() {
 }
 
 docker_existing_repo() {
+    local file
+    local -a candidates
     if [ "$DOCKER_FAMILY" = apt ]; then
-        grep -Eil 'download\.docker\.com|docker-ce|sec-toolbox-docker' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null
+        candidates=(/etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources)
     else
-        grep -Eil 'download\.docker\.com|docker-ce|sec-toolbox-docker' /etc/yum.repos.d/*.repo 2>/dev/null
+        candidates=(/etc/yum.repos.d/*.repo)
     fi
+    for file in "${candidates[@]}"; do
+        [ -f "$file" ] || continue
+        grep -Eil 'download\.docker\.com|docker-ce|sec-toolbox-docker' "$file" && return 0
+    done
+    return 1
 }
 
 verify_docker_key() {
     local file="$1" expected="$2" work="$3" fingerprints
-    fingerprints=$(gpg --homedir "$work" --batch --show-keys --with-colons "$file" 2>/dev/null |
+    fingerprints=$(set -o pipefail; gpg --homedir "$work" --batch --show-keys --with-colons "$file" 2>/dev/null |
         awk -F: '$1=="pub" { primary=1; next } $1=="fpr" && primary { print $10; primary=0 }') || return 1
     [ "$fingerprints" = "$expected" ] || { ui_fail 'Docker 签名主密钥指纹不匹配，拒绝此下载。'; return 1; }
 }
@@ -113,7 +120,7 @@ docker_host_ready() {
 }
 
 install_docker() (
-    local work root repo key keep_repo=0 virt="" cmd
+    local work root repo key keep_repo=0 virt=""
     [ "${SEC_LOCAL_MODE:-0}" != 1 ] || { ui_fail '本地模式不进行联网安装。'; return 1; }
     docker_platform || return 1
     docker_host_ready || { ui_fail '自动安装暂要求 systemd 正常运行。'; return 1; }
@@ -126,9 +133,10 @@ install_docker() (
     ui_warn '官方安装仓库失败时尝试阿里、清华；这不是 Docker Hub 镜像加速。'
     confirm_action 'INSTALL DOCKER' || return 1
     command -v flock >/dev/null 2>&1 || { ui_fail '缺少 flock，请安装 util-linux。'; return 1; }
+    [ ! -L "$DOCKER_BACKUPS" ] && [ ! -L "$DOCKER_BACKUPS/.install.lock" ] || return 1
     mkdir -p "$DOCKER_BACKUPS" || return 1
     chmod 700 "$DOCKER_BACKUPS" || return 1
-    exec 8>"$DOCKER_BACKUPS/.install.lock" || return 1
+    exec 8>>"$DOCKER_BACKUPS/.install.lock" || return 1
     flock -n 8 || { ui_fail '另一个 Docker 操作正在运行。'; return 1; }
     docker_conflicts && return 1
     if [ "$DOCKER_FAMILY" = apt ]; then
@@ -209,8 +217,8 @@ validate_registry_url() {
 merge_registry_mirror() {
     local original="$1" target="$2" url="$3"
     validate_registry_url "$url" || return 1
-    jq --arg url "${url%/}" '
-        if type != "object" then error("daemon.json must be an object") else . end |
+    jq -es --arg url "${url%/}" '
+        if length != 1 or (.[0] | type) != "object" then error("daemon.json must contain one object") else .[0] end |
         if has("registry-mirrors") and ((.["registry-mirrors"] | type) != "array" or any(.["registry-mirrors"][]; type != "string"))
         then error("registry-mirrors must be a string array") else . end |
         .["registry-mirrors"] = ([$url] + ((.["registry-mirrors"] // []) | map(select(. != $url))))
@@ -231,9 +239,10 @@ configure_docker_mirror() (
     validate_registry_url "$url" || { ui_fail '地址必须为不含账号、路径、参数的 HTTPS 主机地址。'; return 1; }
     code=$(curl -sS --proto '=https' --connect-timeout 5 --max-time 12 -o /dev/null -w '%{http_code}' "${url%/}/v2/") || return 1
     [ "$code" = 200 ] || { ui_fail "镜像 API 返回 $code，不能确认可用于匿名镜像加速；未修改。"; return 1; }
+    [ ! -L "$DOCKER_BACKUPS" ] && [ ! -L "$DOCKER_BACKUPS/.install.lock" ] || return 1
     mkdir -p "$DOCKER_BACKUPS" || return 1
     chmod 700 "$DOCKER_BACKUPS" || return 1
-    exec 8>"$DOCKER_BACKUPS/.install.lock" || return 1
+    exec 8>>"$DOCKER_BACKUPS/.install.lock" || return 1
     flock -n 8 || { ui_fail '另一个 Docker 操作正在运行。'; return 1; }
     work=$(mktemp -d "$DOCKER_BACKUPS/mirror.XXXXXX") || return 1
     if [ -e "$DOCKER_DAEMON_CONFIG" ]; then

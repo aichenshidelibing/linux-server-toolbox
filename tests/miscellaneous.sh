@@ -37,7 +37,10 @@ swap_fixture() {
     systemctl() { return 0; }
     swap_reload_systemd() { return 0; }
     findmnt() { echo ext4; }
-    read_swap_plan() { SWAP_RAM=1024 SWAP_EXISTING=0 SWAP_FREE=10000; calculate_swap_plan 1024 0 10000 20000; }
+    read_swap_plan() {
+        SWAP_RAM=1024 SWAP_EXISTING=0 SWAP_FREE=10000
+        calculate_swap_plan "$SWAP_RAM" "$SWAP_EXISTING" "$SWAP_FREE" 20000
+    }
     dd() { printf 'test-allocated-bytes\n' >> "$SWAP_FILE"; }
     mkswap() { return 0; }
     swapon() { printf '%s file 262144 0 -2\n' "$SWAP_FILE" >> "$SWAP_PROC"; }
@@ -47,6 +50,7 @@ swap_fixture() {
     swap_file_active || fail 'swap not active'
     eq "$(stat -c %a "$SWAP_FILE")" 600 'private swap file'
     grep -qF "$SWAP_FILE none swap sw 0 0" "$SWAP_FSTAB"
+    cmp "$SWAP_FSTAB.original" "$SWAP_BACKUPS"/fstab.?????? || fail 'original fstab backup mismatch'
     before=$(sha256sum "$SWAP_FILE")
     if create_swap <<< $'512\nCREATE SWAP' 2>/dev/null; then fail 'existing swap overwritten'; fi
     eq "$(sha256sum "$SWAP_FILE")" "$before" 'existing file unchanged'
@@ -66,7 +70,7 @@ swap_fixture() {
     if create_swap <<< $'256\nCREATE SWAP' 2>/dev/null; then fail 'post activation failure accepted'; fi
     [ ! -e "$SWAP_FILE" ] || fail 'new swap not cleaned up after deactivation'
     if grep -qF "$SWAP_FILE" "$SWAP_FSTAB"; then fail 'failed swap still in fstab'; fi
-    grep -q 'UUID=example' "$SWAP_FSTAB"
+    cmp "$SWAP_FSTAB" "$SWAP_FSTAB.original" || fail 'rollback changed original fstab bytes'
     swap_fixture cannot-disable
     swapoff() { return 1; }
     if create_swap <<< $'256\nCREATE SWAP' 2>/dev/null; then fail 'failed swapoff accepted'; fi
@@ -98,6 +102,8 @@ echo 'PASS: Swap transaction, active verification, duplicate protection, rollbac
     eq "$(jq '."registry-mirrors" | length' "$TMP/merged.json")" 2 'idempotent mirror merge'
     printf '{"registry-mirrors":"bad"}' > "$TMP/bad.json"
     if merge_registry_mirror "$TMP/bad.json" "$TMP/bad-result" https://new.example 2>/dev/null; then fail 'bad mirror type accepted'; fi
+    printf '{}\n{}\n' > "$TMP/bad.json"
+    if merge_registry_mirror "$TMP/bad.json" "$TMP/bad-result" https://new.example 2>/dev/null; then fail 'multiple JSON documents accepted'; fi
     curl() { printf 401; }
     docker_hub_reachable || fail 'normal auth challenge reported unreachable'
     curl() { printf 503; }
@@ -140,17 +146,22 @@ echo 'PASS: Registry save without restart, failed restart rollback, invalid conf
     detect_platform() { SEC_OS_ID=debian; SEC_OS_VERSION=13; }
     dpkg() { echo arm64; }
     docker_platform
-    eq "$DOCKER_DISTRO:$DOCKER_SUITE:$DOCKER_ARCH" debian:trixie:arm64 'Debian ARM routing'
+    eq "$DOCKER_FAMILY:$DOCKER_DISTRO:$DOCKER_SUITE:$DOCKER_ARCH" apt:debian:trixie:arm64 'Debian ARM routing'
     detect_platform() { SEC_OS_ID=ubuntu; SEC_OS_VERSION=24.04; }
     docker_platform
     eq "$DOCKER_SUITE" noble 'Ubuntu routing'
     detect_platform() { SEC_OS_ID=rocky; SEC_OS_VERSION=9.5; }
     uname() { echo x86_64; }
     docker_platform
-    eq "$DOCKER_DISTRO:$DOCKER_SUITE" centos:9 'RPM routing'
+    eq "$DOCKER_FAMILY:$DOCKER_DISTRO:$DOCKER_SUITE" rpm:centos:9 'RPM routing'
     # Key parser enforces a single matching primary key; rejects extra primary keys.
     gpg() { printf 'pub:::::::::\nfpr:::::::::TESTFINGERPRINT:\nfpr:::::::::SUBKEY:\n'; }
     verify_docker_key ignored TESTFINGERPRINT "$TMP" || fail 'matching primary rejected'
+    (
+        set +o pipefail
+        gpg() { printf 'pub:::::::::\nfpr:::::::::TESTFINGERPRINT:\n'; return 1; }
+        if verify_docker_key ignored TESTFINGERPRINT "$TMP"; then fail 'failed GPG command accepted'; fi
+    )
     if verify_docker_key ignored WRONG "$TMP" 2>/dev/null; then fail 'wrong key accepted'; fi
     gpg() { printf 'pub:::::::::\nfpr:::::::::TESTFINGERPRINT:\npub:::::::::\nfpr:::::::::OTHER:\n'; }
     if verify_docker_key ignored TESTFINGERPRINT "$TMP" 2>/dev/null; then fail 'extra primary key accepted'; fi
@@ -193,6 +204,7 @@ echo 'PASS: RPM source rendering and package signature enforcement'
     docker() { return 0; }
     docker_hub_reachable() { return 1; }
     install_docker <<< 'INSTALL DOCKER'
+    eq "$(stat -c %a "$DOCKER_BACKUPS")" 700 'private Docker install records'
     eq "$(head -n1 "$TMP/probed-roots")" https://download.docker.com 'official first'
     eq "$(sed -n '2p' "$TMP/probed-roots")" https://mirrors.aliyun.com/docker-ce 'mirror fallback'
     grep -q 'install -y --no-remove docker-ce' "$TMP/apt-calls"
@@ -232,7 +244,7 @@ echo 'PASS: Miscellaneous dependencies include certificates and stop on a failed
     SEC_GITHUB_ACCEL_FILE="$TMP/download-targets/preferred-mirrors"
     cmd_exists() { [ "$1" = wget ]; }
     wget() {
-        local output= url= arg https_only=0 redirect_limit=0
+        local output="" url="" arg https_only=0 redirect_limit=0
         while [ "$#" -gt 0 ]; do
             arg=$1
             [ "$arg" = --https-only ] && https_only=1
@@ -245,7 +257,7 @@ echo 'PASS: Miscellaneous dependencies include certificates and stop on a failed
         printf '#!/usr/bin/env bash\n# <SEC_SCRIPT_MARKER_v2.3>\necho fixture\n' > "$output"
     }
     download_script miscellaneous.sh >/dev/null
-    eq "$(cat "$TMP/downloaded-url")" 'https://gh-proxy.org/https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main/miscellaneous.sh' 'new repository default URL'
+    eq "$(cat "$TMP/downloaded-url")" 'https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main/miscellaneous.sh' 'new repository default URL'
     [ -x miscellaneous.sh ] || fail 'new entrypoint not saved as executable'
     printf 'https://mirror.example/https://raw.githubusercontent.com\n' > "$SEC_GITHUB_ACCEL_FILE"
     download_script lib/fail2ban.sh >/dev/null
@@ -268,6 +280,9 @@ echo 'PASS: renamed repository URLs, mirror routing, Fail2ban whitelist, obsolet
             printf 'detect_platform() { SEC_PLATFORM=debian; }\n' > lib/platform.sh
         fi
     }
+    download_module ssh-policy.sh
+    eq "$(cat "$TMP/hardening-downloads")" $'lib/fail2ban.sh\nssh-policy.sh' 'SSH policy requires Fail2ban library'
+    : > "$TMP/hardening-downloads"
     download_module system-hardening.sh
     for part in lib/platform.sh lib/apt.sh lib/bbr.sh lib/fail2ban.sh lib/apt-rewrite.awk platforms/debian.sh ssh-policy.sh system-hardening.sh; do
         grep -qx "$part" "$TMP/hardening-downloads" || fail "missing hardening dependency: $part"

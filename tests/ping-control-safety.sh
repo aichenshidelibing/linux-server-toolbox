@@ -109,6 +109,29 @@ apply_iptables_block >/dev/null 2>&1 || fail 'iptables block failed with an exis
 [[ "$(grep -o -- ' -I INPUT ' <<< "$IPTABLES_LOG" | wc -l)" -eq "$iptables_insert_count" ]] || fail 'iptables inserted a redundant rule'
 pass 'iptables reuses an existing untagged DROP rule'
 
+(
+    PING_SYSCTL_FILE=$TMP_DIR/ping.conf
+    runtime=0
+    sysctl() {
+        case "$1" in
+            -n) printf '%s\n' "$runtime" ;;
+            -w) runtime=${2#*=} ;;
+            *) fail 'unrelated sysctl settings reloaded' ;;
+        esac
+    }
+    apply_ping_kernel 1
+    [[ $runtime == 1 && -f $PING_SYSCTL_FILE ]] || fail 'kernel block not persisted'
+    apply_ping_kernel 0
+    [[ $runtime == 0 && ! -e $PING_SYSCTL_FILE ]] || fail 'kernel allow did not clean up'
+    printf '# administrator settings\n' > "$PING_SYSCTL_FILE"
+    if apply_ping_kernel 1 >/dev/null; then fail 'unmanaged kernel file replaced'; fi
+    if apply_ping_kernel 0 >/dev/null; then fail 'unmanaged kernel file removed'; fi
+    grep -Fxq '# administrator settings' "$PING_SYSCTL_FILE" || fail 'foreign sysctl changed'
+    add_item 内核层 test test false
+    apply_action 1 || fail 'unchanged policy reapplied'
+)
+pass 'kernel changes touch only the Ping key and preserve administrator files'
+
 # EOF must leave the menu cleanly instead of repeating the prompt forever.
 mkdir -p "$TMP_DIR/menu-bin"
 cat > "$TMP_DIR/menu-bin/id" <<'EOF'

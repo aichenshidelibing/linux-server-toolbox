@@ -29,7 +29,7 @@ read_swap_plan() {
     while [ ! -d "$disk_parent" ]; do disk_parent=$(dirname "$disk_parent"); done
     SWAP_RAM=$(awk '/^MemTotal:/ { print int($2/1024) }' /proc/meminfo)
     # Includes active partitions, swapfiles and zram, not just free swap.
-    SWAP_EXISTING=$(awk 'NR>1 { n+=$3 } END { print int(n/1024) }' /proc/swaps)
+    SWAP_EXISTING=$(awk 'NR>1 { n+=$3 } END { print int(n/1024) }' "$SWAP_PROC") || return 1
     read -r total free < <(df -Pm -- "$disk_parent" | awk 'NR==2 { print $2, $4 }')
     [[ "$SWAP_RAM:$SWAP_EXISTING:$total:$free" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+$ ]] || return 1
     SWAP_FREE="$free"
@@ -57,6 +57,17 @@ swap_reload_systemd() {
     fi
 }
 
+swap_replace_fstab() {
+    local source=$1 expected=$2 tmp
+    tmp=$(mktemp "${SWAP_FSTAB}.XXXXXX") || return 1
+    if cp -p -- "$source" "$tmp" && [ ! -L "$SWAP_FSTAB" ] &&
+       cmp -s "$expected" "$SWAP_FSTAB" && mv -fT -- "$tmp" "$SWAP_FSTAB"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
 create_swap() (
     local size fs virt="" committed=0 created=0 backup="" fstab_written=0
     local cmd
@@ -68,7 +79,8 @@ create_swap() (
     [ ! -L "$SWAP_DIR" ] && [ ! -L "$SWAP_FILE" ] && [ ! -L "$SWAP_FSTAB" ] || { ui_fail '路径含符号链接，停止。'; return 1; }
     [ -f "$SWAP_FSTAB" ] || { ui_fail '未找到 fstab。'; return 1; }
     mkdir -p "$SWAP_DIR" || return 1
-    exec 9>"$SWAP_DIR/.swap.lock" || return 1
+    [ ! -L "$SWAP_DIR/.swap.lock" ] && [ ! -L "$SWAP_BACKUPS" ] || return 1
+    exec 9>>"$SWAP_DIR/.swap.lock" || return 1
     flock -n 9 || { ui_fail '另一个 Swap 操作正在运行。'; return 1; }
     [ ! -e "$SWAP_FILE" ] || { ui_fail "$SWAP_FILE 已存在，不覆盖、不自动扩容。"; return 1; }
     if awk -v path="$SWAP_FILE" '!/^#/ && $1==path { found=1 } END { exit !found }' "$SWAP_FSTAB"; then
@@ -92,6 +104,9 @@ create_swap() (
     chmod 700 "$SWAP_BACKUPS" || return 1
     backup=$(mktemp "$SWAP_BACKUPS/fstab.XXXXXX") || return 1
     cp -p "$SWAP_FSTAB" "$backup" || return 1
+    if awk -v path="$SWAP_FILE" '$1==path { found=1 } END { exit !found }' "$backup"; then
+        ui_fail '确认期间 fstab 已加入该 Swap 路径，操作取消。'; return 1
+    fi
     cleanup_swap() {
         [ "$committed" -eq 0 ] || return 0
         if [ "$created" -eq 1 ]; then
@@ -107,13 +122,11 @@ create_swap() (
                 fi
             fi
             if [ "$fstab_written" -eq 1 ]; then
-                # Remove only our entry; preserve other contemporaneous fstab edits.
-                local tmp
-                tmp=$(mktemp) || return 1
-                if awk -v path="$SWAP_FILE" '$0!="# sec-toolbox swap" && $1!=path' "$SWAP_FSTAB" > "$tmp"; then
-                    cat "$tmp" > "$SWAP_FSTAB" || { rm -f "$tmp"; return 1; }
-                else rm -f "$tmp"; return 1; fi
-                rm -f "$tmp"
+                # Never overwrite edits made after our transaction.
+                if ! cmp -s "$SWAP_FSTAB" "$backup" && ! swap_replace_fstab "$backup" "$backup.candidate"; then
+                    ui_fail "fstab 已变更或无法恢复，保留文件供人工核对: $backup"
+                    return 1
+                fi
                 swap_reload_systemd || ui_warn 'fstab 已回滚，但 systemd 重读失败，请手动 daemon-reload。'
             fi
             rm -f -- "$SWAP_FILE"
@@ -130,8 +143,13 @@ create_swap() (
     mkswap "$SWAP_FILE" || return 1
     swapon "$SWAP_FILE" || return 1
     swap_file_active || { ui_fail '内核未确认 Swap 启用。'; return 1; }
+    cp -p -- "$backup" "$backup.candidate" || return 1
+    printf '\n# sec-toolbox swap\n%s none swap sw 0 0\n' "$SWAP_FILE" >> "$backup.candidate" || return 1
     fstab_written=1
-    printf '\n# sec-toolbox swap\n%s none swap sw 0 0\n' "$SWAP_FILE" >> "$SWAP_FSTAB" || return 1
+    if ! swap_replace_fstab "$backup.candidate" "$backup"; then
+        fstab_written=0
+        ui_fail 'fstab 已变更或无法写入，操作取消。'; return 1
+    fi
     swap_reload_systemd || { ui_fail 'systemd 重读配置失败，回滚。'; return 1; }
     committed=1
     ui_ok "已创建并启用 ${size} MiB Swap；fstab 备份: $backup"

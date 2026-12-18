@@ -24,7 +24,7 @@ function legacy(line,    a,n,i,u,s,pos) {
     u=a[i]; s=a[i+1]
     if (!official(u)) { print line; return }
     if (!valid_suite(s)) error("未知或混合发行版套件 " s)
-    if (line ~ /trusted[ \t]*=[ \t]*yes|allow-insecure[ \t]*=[ \t]*yes/) error("源配置禁用了签名检查")
+    if (tolower(line) ~ /(^|[[:space:]\[])(trusted|allow-insecure|allow-weak|allow-downgrade-to-insecure)[ \t]*=[ \t]*(yes|true|1|on)([[:space:]\]]|$)/) error("源配置禁用了签名检查")
     matched++
     pos=index(line,u)
     print substr(line,1,pos-1) (s ~ /-security$/ ? security : mirror) substr(line,pos+length(u))
@@ -62,7 +62,9 @@ function stanza(    f,key,i,n,urls,ns,suites,known,other,normal,sec,duplicates) 
         return
     }
     if (other || duplicates) error("混合第三方 URIs 或重复 DEB822 字段，请手动处理")
-    if (tolower(f["trusted"])=="yes" || tolower(f["allow-insecure"])=="yes") error("源配置禁用了签名检查")
+    for (key in f)
+        if (key ~ /^(trusted|allow-insecure|allow-weak|allow-downgrade-to-insecure)$/ && tolower(f[key]) ~ /^(yes|true|1|on)$/)
+            error("源配置禁用了签名检查")
     ns=split(f["suites"],suites,/[ \t]+/)
     for(i=1;i<=ns;i++) {
         if(!valid_suite(suites[i])) error("未知或混合发行版套件 " suites[i])

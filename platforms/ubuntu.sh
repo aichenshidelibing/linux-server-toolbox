@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # <SEC_SCRIPT_MARKER_v2.3>
-PLATFORM_LABEL="Ubuntu LTS"
 platform_apt_policy() {
     case "$SEC_OS_VERSION" in
         20.04) APT_CODENAME=focal ;;
@@ -21,4 +20,5 @@ platform_apt_policy() {
             APT_SECURITY=$APT_OFFICIAL ;;
         *) return 1 ;;
     esac
+    platform_check_apt_policy "$APT_CODENAME" "$APT_ARCH" "$APT_REPO" "$APT_OFFICIAL" "$APT_SECURITY"
 }

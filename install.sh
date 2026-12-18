@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # <SEC_SCRIPT_MARKER_v2.3>
-# SEC_TOOLBOX_VERSION=4.6.1
+# SEC_TOOLBOX_VERSION=4.7.0
 # install.sh - Linux 服务器工具箱主控台
 # 特性：资源仪表盘 | 版本自检 | 本地模式 | BBR 多版本 | 网络加速中心
 
@@ -26,10 +26,9 @@ done
 export SEC_LOCAL_MODE
 
 # --- 配置 ---
-GITHUB_BASE="https://gh-proxy.org/https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main"
-GITHUB_RAW_BASE="https://github.com/aichenshidelibing/linux-server-toolbox/raw/refs/heads/main"
+GITHUB_BASE="https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main"
 TAG_MARKER="<SEC_SCRIPT_MARKER_v2.3>"
-SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.6.1}"
+SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.7.0}"
 SEC_TOOLBOX_VERSION_URL="${SEC_TOOLBOX_VERSION_URL:-$GITHUB_BASE/install.sh}"
 SEC_UPDATE_CHECK="${SEC_UPDATE_CHECK:-1}"
 
@@ -43,20 +42,20 @@ detect_env() {
 
     # 2. 颜色定义 [已修复 GREY 缺失问题]
     RED=$(printf '\033[31m'); GREEN=$(printf '\033[32m'); YELLOW=$(printf '\033[33m'); BLUE=$(printf '\033[34m'); 
-    PURPLE=$(printf '\033[35m'); CYAN=$(printf '\033[36m'); WHITE=$(printf '\033[37m'); GREY=$(printf '\033[90m');
+    CYAN=$(printf '\033[36m'); WHITE=$(printf '\033[37m'); GREY=$(printf '\033[90m');
     RESET=$(printf '\033[0m'); BOLD=$(printf '\033[1m')
     if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-dumb}" = dumb ]; then
-        RED='' GREEN='' YELLOW='' BLUE='' PURPLE='' CYAN='' WHITE='' GREY='' RESET='' BOLD=''
+        RED='' GREEN='' YELLOW='' BLUE='' CYAN='' WHITE='' GREY='' RESET='' BOLD=''
     fi
 
     # 3. 图标定义
     if [ "$USE_EMOJI" == "1" ]; then
         # 单一图标集，兼容 SSH 和 VNC 客户端
-        I_MAIN="▶"; I_OK="✓"; I_WARN="!"; I_FAIL="✗"; I_INFO="»"
-        I_DL="↓"; I_SET="⚙"; I_SYS="●"; I_EXIT="×"; I_CHECK="?"
+        I_OK="✓"; I_WARN="!"; I_FAIL="✗"; I_INFO="»"
+        I_DL="↓"; I_CHECK="?"
     else
-        I_MAIN="[*]"; I_OK="[OK]"; I_WARN="[!]"; I_FAIL="[X]"; I_INFO="[i]"
-        I_DL="[DL]"; I_SET="[ST]"; I_SYS="[SYS]"; I_EXIT="[Q]"; I_CHECK="[CK]"
+        I_OK="[OK]"; I_WARN="[!]"; I_FAIL="[X]"; I_INFO="[i]"
+        I_DL="[DL]"; I_CHECK="[CK]"
     fi
 }
 detect_env
@@ -92,7 +91,7 @@ dashboard_cpu_counters() {
     return 0
 }
 dashboard_collect_cpu() {
-    local root="${SEC_DASH_PROC_ROOT:-/proc}" key value fallback='' cores=0 line
+    local root="${SEC_DASH_PROC_ROOT:-/proc}" key value fallback='' cores=0
     local before_total before_idle elapsed idle busy load1='' load5='' load15='' rest
     if [ -r "$root/cpuinfo" ]; then
         while IFS=: read -r key value; do
@@ -244,7 +243,7 @@ dashboard_collect_disk() {
         listing=$(LC_ALL=C df -Pk -l / 2>/dev/null) || return 0
     fi
     while read -r filesystem total used available percent mountpoint rest; do
-        [ "${mountpoint:-}" = / ] && [ -z "${rest:-}" ] || continue
+        [ -n "$filesystem" ] && [ "${mountpoint:-}" = / ] && [ -z "${rest:-}" ] || continue
         dashboard_uint "${total:-}" || continue
         total=$DASH_METRIC_NUMBER; [ "$total" -gt 0 ] || continue
         dashboard_uint "${used:-}" || continue
@@ -319,7 +318,7 @@ dashboard_cell() {
     printf -v DASH_CELL '%s%*s' "$result" "$((limit-used))" ''
 }
 dashboard_rule() {
-    local edge=${1:-+} fill
+    local edge=+ fill
     printf -v fill '%*s' "$((DASH_WIDTH-2))" ''
     fill=${fill// /-}
     printf '%s%s%s%s%s\n' "$CYAN" "$edge" "$fill" "$edge" "$RESET"
@@ -417,6 +416,10 @@ dashboard_render() {
     dashboard_row "逻辑核数  ${DASH_CPU_CORES:-不可用}" "$mem_size" "$GREY"
     dashboard_row "$disk" "$swap" "$disk_color" "$swap_color"
     dashboard_row "$disk_size" "$swap_size" "$GREY"
+    if [ -n "${DASH_DISK_AVAILABLE_KIB:-}" ]; then
+        dashboard_size "$DASH_DISK_AVAILABLE_KIB"
+        dashboard_row "根分区可用  $DASH_SIZE" '' "$GREY"
+    fi
     dashboard_row "负载  ${DASH_LOAD:-不可用}  (1/5/15 min)"
     if [[ "${DASH_TEMP_MILLI:-}" =~ ^-?[0-9]{1,6}$ ]]; then
         n=$DASH_TEMP_MILLI; magnitude=${n#-}; magnitude=$((10#$magnitude))
@@ -448,22 +451,26 @@ download_script() {
         *) ui_fail "无效组件路径: $name"; return 1 ;;
     esac
     local url="${GITHUB_BASE}/${name}" mirror
+    if [ -L "$name" ] || [ -L "$(dirname -- "$name")" ] || { [ -e "$name" ] && [ ! -f "$name" ]; }; then
+        ui_fail "组件路径含符号链接或不是普通文件: $name"
+        return 1
+    fi
     local mirror_file="${SEC_GITHUB_ACCEL_FILE:-/etc/sec-toolbox/github-mirrors}"
     # 网络加速模块保存的首选源在下一次下载时生效；按数据读取，绝不 source 配置。
-    if [ -f "$mirror_file" ]; then
+    if [ -f "$mirror_file" ] && [ ! -L "$mirror_file" ]; then
         while IFS= read -r mirror || [ -n "$mirror" ]; do
-            [[ "$mirror" =~ ^https://[^[:space:]]+$ ]] || continue
+            [[ "$mirror" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/[a-zA-Z0-9./:_-]*)?$ ]] || continue
             url="${mirror%/}/aichenshidelibing/linux-server-toolbox/main/${name}"
             break
         done < "$mirror_file"
     fi
 
     if [ "$SEC_LOCAL_MODE" = 1 ]; then
-        if [ -f "$name" ]; then
+        if [ -f "$name" ] && validate_component "$name" "$name"; then
             echo -e "${GREY}[本地] 已就绪 $name${RESET}"
             return 0
         fi
-        echo -e "${RED}失败 (本地模式且 $name 不存在)${RESET}"
+        echo -e "${RED}失败 (本地组件 $name 缺失或校验失败)${RESET}"
         return 1
     fi
 
@@ -478,8 +485,8 @@ download_script() {
     fi
     # 下载失败/HTML 错误页不能覆盖已有可用脚本；标记和语法检查不是签名验证。
     if [ "$ok" -eq 1 ] && [ -s "$tmp" ] &&
-       sed -i 's/\r$//' "$tmp" && grep -Fq "$TAG_MARKER" "$tmp" && validate_component "$name" "$tmp"; then
-        if chmod +x "$tmp" && mv -f -- "$tmp" "$name"; then
+       sed -i 's/\r$//' "$tmp" && grep -Fxq "# $TAG_MARKER" "$tmp" && validate_component "$name" "$tmp"; then
+        if chmod 0700 "$tmp" && mv -fT -- "$tmp" "$name"; then
             echo -e "${GREEN}成功${RESET}"
             return 0
         fi
@@ -498,12 +505,16 @@ validate_component() {
     fi
 }
 ensure_platform() {
+    [ ! -L lib ] && [ ! -L lib/platform.sh ] || return 1
     if [ ! -f lib/platform.sh ]; then download_script lib/platform.sh || return 1; fi
     source ./lib/platform.sh
     detect_platform || return 1
 }
 download_module() {
     local name="$1" part
+    if [ "$name" = ssh-policy.sh ]; then
+        download_script lib/fail2ban.sh || return 1
+    fi
     if [ "$name" = miscellaneous.sh ]; then
         for part in lib/platform.sh lib/docker.sh lib/swap.sh lib/certificate.sh; do
             download_script "$part" || return 1
@@ -524,7 +535,7 @@ download_module() {
 check_update() {
     [ "$SEC_LOCAL_MODE" = 1 ] && return 0
     [ "$SEC_UPDATE_CHECK" != 1 ] && return 0
-    local remote_ver="" tmp
+    local remote_ver="" tmp upd
     tmp=$(mktemp 2>/dev/null) || return 1
     if cmd_exists curl; then
         curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 3 --max-time 8 -o "$tmp" "$SEC_TOOLBOX_VERSION_URL" >/dev/null 2>&1
@@ -535,8 +546,9 @@ check_update() {
         remote_ver=$(grep -E '^# SEC_TOOLBOX_VERSION=' "$tmp" 2>/dev/null | head -1 | cut -d= -f2 | tr -d '[:space:]')
     fi
     rm -f -- "$tmp" 2>/dev/null
-    [ -z "$remote_ver" ] && return 0
-    [ "$remote_ver" = "$SEC_TOOLBOX_VERSION" ] && return 0
+    [[ "$remote_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+    [ "$remote_ver" != "$SEC_TOOLBOX_VERSION" ] || return 0
+    [ "$(printf '%s\n' "$SEC_TOOLBOX_VERSION" "$remote_ver" | sort -V | tail -n1)" = "$remote_ver" ] || return 0
     echo -e "${YELLOW}${I_WARN} 远端版本: $remote_ver (本地: $SEC_TOOLBOX_VERSION)${RESET}"
     echo -ne "${CYAN}是否进入 [9] 下载中心更新? (y/N/s=永久跳过本次会话): ${RESET}"
     read -r upd
@@ -635,16 +647,16 @@ cleanup_scripts() {
         [ -e "$f" ] || continue
         candidate=$(readlink -f -- "$SCRIPT_DIR/$f") || continue
         [ "$candidate" = "$current_script" ] && continue
-        grep -q "$TAG_MARKER" "$f" 2>/dev/null && files+=("$f")
+        [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "$(dirname -- "$f")" ] || continue
+        grep -Fxq -- "# $TAG_MARKER" "$f" 2>/dev/null && files+=("$f")
     done
 
     if [ "${#files[@]}" -gt 0 ]; then
-        printf "${WHITE}发现待删文件:${RESET}\n"
+        printf "%s发现待删文件:%s\n" "$WHITE" "$RESET"
         printf "  ${YELLOW}%s${RESET}\n" "${files[@]}"
-        read -p "确认清理？(yes/no): " c
+        read -rp "确认清理？(yes/no): " c
         if [ "$c" == "yes" ]; then
-            rm -f -- "${files[@]}"
-            ui_ok "清理完成。"
+            if rm -f -- "${files[@]}"; then ui_ok "清理完成。"; else ui_fail "部分文件清理失败。"; fi
         else
             echo "已取消。"
         fi

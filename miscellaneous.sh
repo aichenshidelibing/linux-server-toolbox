@@ -9,8 +9,14 @@ ui_fail() { printf '[FAIL] %s\n' "$*" >&2; }
 confirm_action() { local input; read -rp "请输入 $1 确认（其他输入取消）: " input && [ "$input" = "$1" ]; }
 for dependency in lib/platform.sh lib/docker.sh lib/swap.sh lib/certificate.sh; do
     [ -r "$MODULE_DIR/$dependency" ] || { ui_fail "缺少 $dependency，请从 install.sh 下载 杂项模块。"; return 1 2>/dev/null || exit 1; }
-    source "$MODULE_DIR/$dependency"
 done
+if ! source "$MODULE_DIR/lib/platform.sh" ||
+   ! source "$MODULE_DIR/lib/docker.sh" ||
+   ! source "$MODULE_DIR/lib/swap.sh" ||
+   ! source "$MODULE_DIR/lib/certificate.sh"; then
+    ui_fail '杂项模块依赖加载失败。'
+    return 1 2>/dev/null || exit 1
+fi
 
 miscellaneous_main() {
     [ "$(id -u)" -eq 0 ] || { ui_fail '请以 root 运行。'; return 1; }

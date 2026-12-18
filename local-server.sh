@@ -55,6 +55,7 @@ def text(path):
 def iface_valid(iface):
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', iface) or iface == 'lo': die('无效网卡名称')
 def unicast(s):
+    if '%' in s: die('暂不支持带scope的地址')
     a = ipaddress.ip_address(s)
     if a.is_unspecified or a.is_multicast or a.is_loopback or a.is_reserved: die('需要有效单播IP: '+s)
     if a.version==4 and int(a)<16777216: die('不能使用0.0.0.0/8地址')
@@ -207,6 +208,8 @@ try:
             for line in lines[start+1:end]:
                 words=line.split('#',1)[0].split()
                 if not words or words[0] not in remove: newlines.append(line)
+            if (op=='static' or mode=='manual') and not newlines[-1].endswith('\n'):
+                newlines[-1]+='\n'
             if op=='static':
                 newlines.append('    address '+str(ipaddress.IPv4Interface(cidr))+'\n')
                 if gw: newlines.append('    gateway '+gw+'\n')
@@ -633,7 +636,7 @@ ls_cancel_timer() { ls_exec systemctl stop "$(basename -- "$1").timer" >/dev/nul
 ls_rollback_transaction() (
     local dir=$1 status
     ls_valid_transaction "$dir" || { ls_error '备份路径或权限无效。'; return 1; }
-    exec 9>"$dir/lock"; flock -x 9 || return 1
+    exec 9>>"$dir/lock" && flock -x 9 || return 1
     status=$(ls_python get "$dir/state.json" status) || return 1
     case "$status" in pending|rollback-failed) ;; *) return 0;; esac
     if ls_python write "$dir/state.json" original && ls_reload_plan "$dir/state.json" before >>"$dir/apply.log" 2>&1; then
@@ -649,22 +652,27 @@ ls_rollback_transaction() (
 ls_keep_transaction() (
     local dir=$1
     ls_valid_transaction "$dir" || return 1
-    exec 9>"$dir/lock"; flock -x 9 || return 1
+    exec 9>>"$dir/lock" && flock -x 9 || return 1
     [ "$(ls_python get "$dir/state.json" status)" = pending ] || { ls_error '此事务已回滚或已结束，不能再保留。'; return 1; }
     ls_python status "$dir/state.json" committed || return 1
     ls_cancel_timer "$dir"
     ls_info "已保留新配置，备份: $dir"
 )
 ls_start_transaction() (
-    local plan=$1 dir pending path LS_COMMAND_DEADLINE=0
+    local plan=$1 dir pending path status LS_COMMAND_DEADLINE=0
     ls_require_write || return 1
     umask 077
     mkdir -p -- "$LS_STATE_ROOT" || return 1
     [ ! -L "$LS_STATE_ROOT/.lock" ] || return 1
-    exec 8>"$LS_STATE_ROOT/.lock"; flock -n 8 || { ls_error '已有网络操作正在执行。'; return 1; }
+    exec 8>>"$LS_STATE_ROOT/.lock" && flock -n 8 || { ls_error '已有网络操作正在执行。'; return 1; }
     for pending in "$LS_STATE_ROOT"/ls-net-*/state.json; do
         [ -f "$pending" ] || continue
-        case "$(ls_python get "$pending" status)" in pending|rollback-failed) ls_error "存在未结束的事务: $(dirname -- "$pending")"; return 1;; esac
+        ls_path_secure "$pending" || return 1
+        status=$(ls_python get "$pending" status) || { ls_error "无法读取网络事务: $pending"; return 1; }
+        case "$status" in
+            committed|rolled-back|not-applied) ;;
+            *) ls_error "存在未结束或未知的事务: $(dirname -- "$pending")"; return 1;;
+        esac
     done
     ls_plan_context_ready "$plan" || return 1
     # Refuse unsafe original files before constructing a root recovery worker.
@@ -673,8 +681,8 @@ ls_start_transaction() (
     done < <(/usr/bin/python3 -c 'import json,sys; [print(x["path"]) for x in json.load(open(sys.argv[1])).get("files",[])]' "$plan")
     dir=$(mktemp -d "$LS_STATE_ROOT/ls-net-XXXXXXXX") || return 1
     cp -- "$LS_SCRIPT_PATH" "$dir/engine.sh" && chmod 700 "$dir/engine.sh" || return 1
-    : >"$dir/lock"
-    exec 9>"$dir/lock"; flock -x 9 || return 1
+    : >"$dir/lock" || return 1
+    exec 9>>"$dir/lock" && flock -x 9 || return 1
     ls_python snapshot "$plan" "$dir" || return 1
     if ! ls_nm_unchanged "$dir/state.json"; then
         ls_python status "$dir/state.json" not-applied; return 1
@@ -748,7 +756,7 @@ ls_diagnose() {
     printf '\n监听端口:\n'; if command -v ss >/dev/null 2>&1; then ls_exec ss -lntu; fi
 }
 ls_report() {
-    local dir file
+    local file
     ls_path_secure "$LS_STATE_ROOT" directory || return 1
     (umask 077; mkdir -p -- "$LS_STATE_ROOT/reports") || return 1
     ls_path_secure "$LS_STATE_ROOT/reports" directory || return 1
@@ -865,7 +873,7 @@ ls_service_critical() {
     # These services can interrupt administration, shared storage or networking.
     case "${1,,}" in
         ssh*.service|dropbear*.service|mosh*.service|network*.service|systemd*.service|dbus*.service|polkit*.service|\
-        firewall*.service|firewalld*.service|ufw*.service|nftables*.service|iptables*.service|ip6tables*.service|netfilter*.service|\
+        firewall*.service|fail2ban*.service|ufw*.service|nftables*.service|iptables*.service|ip6tables*.service|netfilter*.service|\
         docker*.service|containerd*.service|podman*.service|kube*.service|libvirt*.service|pve*.service|\
         remote-fs*.service|nfs*.service|rpc*.service|iscsi*.service|open-iscsi*.service|multipath*.service|autofs*.service|smb*.service|samba*.service|winbind*.service|\
         wpa_supplicant*.service|iwd*.service|connman*.service|dhcpcd*.service|dhclient*.service|wicked*.service|\
@@ -1376,7 +1384,7 @@ ls_hostname_cloud_owned() {
     case "$preserve" in true) return 1;; false|unset|unknown) return 0;; *) return 0;; esac
 }
 ls_set_hostname() (
-    local desired=${1:-} old_static old_transient work backup state failed=0
+    local desired=${1:-"--prompt"} old_static old_transient work backup state failed=0
     ls_admin_ready && ls_admin_lock || return 1
     if ls_hostname_cloud_owned; then
         ls_error '发现cloud-init配置，主机名可能在启动时被重写；请先由管理员解除主机名托管。'; return 1
@@ -1384,7 +1392,7 @@ ls_set_hostname() (
     ls_identity_paths_safe || { ls_error 'hostname/hosts的路径、权限或所有权不安全。'; return 1; }
     old_static=$(ls_exec hostnamectl --static) && old_transient=$(ls_exec hostnamectl --transient) || return 1
     printf '当前静态主机名: %s；运行主机名: %s\n' "${old_static:-未设置}" "${old_transient:-未设置}"
-    if [ -z "$desired" ]; then read -rp '新主机名（如nas01或nas01.home.example）: ' desired || return 1; fi
+    if [ "$desired" = --prompt ]; then read -rp '新主机名（如nas01或nas01.home.example）: ' desired || return 1; fi
     desired=$(ls_identity_python validate "$desired") || return 1
     if [ "$desired" = "$old_static" ] && [ "$desired" = "$old_transient" ]; then ls_info '主机名已经一致。'; return 0; fi
     work=$(mktemp -d) || return 1
@@ -1417,11 +1425,11 @@ ls_set_hostname() (
     return 1
 )
 ls_set_timezone() (
-    local desired=${1:-} original zones
+    local desired=${1:-"--prompt"} original zones
     ls_admin_ready && ls_admin_lock || return 1
     original=$(ls_exec timedatectl show --property=Timezone --value) && zones=$(ls_exec timedatectl list-timezones) || return 1
     printf '当前时区: %s\n' "$original"
-    if [ -z "$desired" ]; then read -rp '新时区（如Asia/Shanghai、UTC；菜单可查看完整列表）: ' desired || return 1; fi
+    if [ "$desired" = --prompt ]; then read -rp '新时区（如Asia/Shanghai、UTC；菜单可查看完整列表）: ' desired || return 1; fi
     if ! grep -Fxq -- "$desired" <<< "$zones" || [[ "$desired" == *$'\n'* || -z "$desired" ]]; then
         ls_error '该时区不在系统时区列表中。'; return 1
     fi
@@ -1471,7 +1479,7 @@ ls_identity_time_menu() {
         echo ' [5] 启用已有的自动校时服务'
         echo ' [q] 返回'
         read -rp '请选择: ' choice || return 0
-        case "$choice" in 1) ls_identity_time_status;;2) ls_set_hostname;;3) ls_set_timezone;;
+        case "$choice" in 1) ls_identity_time_status;;2) ls_set_hostname --prompt;;3) ls_set_timezone --prompt;;
             4) ls_exec timedatectl list-timezones;;5) ls_enable_ntp;;q|Q) return 0;;*) ls_error '无效选择。';; esac
     done
 }

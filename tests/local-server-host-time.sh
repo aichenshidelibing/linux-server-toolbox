@@ -269,4 +269,9 @@ ls_identity_time_menu <<<'1
 4
 q' >/dev/null 2>&1
 echo 'PASS: NTP enable-only policy, unsupported/failure states, pending/synchronized distinction and read-only menu'
+fixture interactive
+ls_identity_time_menu <<< $'2\nnas-new.home\nHOSTNAME\n3\nAsia/Shanghai\nTIMEZONE\nq' >/dev/null 2>&1
+eq "$(state_get static)" nas-new.home 'interactive hostname'
+eq "$(state_get timezone)" Asia/Shanghai 'interactive timezone'
+echo 'PASS: menu prompts for hostname and timezone before confirmation'
 echo 'All hostname/time offline tests passed.'
