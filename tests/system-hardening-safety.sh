@@ -89,6 +89,22 @@ echo 'PASS: mismatch and write failures roll back; unmarked files protected'
 echo 'PASS: audit selection, effective SSH settings and journal idempotence/rollback'
 
 (
+    COUNT=3
+    TITLES[1]='其他项目'; TITLES[2]='开启 TCP BBR 加速'; TITLES[3]='另一项目'
+    STATUS[1]=PASS; STATUS[2]=FAIL; STATUS[3]=FAIL
+    SELECTED[1]=TRUE; SELECTED[2]=FALSE; SELECTED[3]=TRUE
+    bbr_settings_healthy() { return 0; }
+    refresh_bbr_audit_status
+    assert_eq "${STATUS[*]}" 'PASS PASS FAIL'
+    assert_eq "${SELECTED[*]}" 'TRUE FALSE TRUE'
+    bbr_settings_healthy() { return 1; }
+    refresh_bbr_audit_status
+    assert_eq "${STATUS[*]}" 'PASS FAIL FAIL'
+    assert_eq "${SELECTED[*]}" 'TRUE FALSE TRUE'
+)
+echo 'PASS: BBR menu refresh checks full settings and preserves other statuses and selections'
+
+(
     keys="$TMP/optional-authorized_keys"
     set_authorized_keys_mode "$keys" || fail 'missing optional authorized_keys was treated as a failure'
     [ ! -e "$keys" ] || fail 'optional permission fix created authorized_keys'

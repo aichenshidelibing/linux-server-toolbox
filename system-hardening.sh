@@ -247,9 +247,16 @@ add_item() {
 }
 
 audit_bbr() {
-    local value
-    value=$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || return 1
-    [[ "$value" =~ ^bbr(2|3)?$ ]]
+    bbr_settings_healthy
+}
+
+refresh_bbr_audit_status() {
+    local id
+    for ((id=1; id<=COUNT; id++)); do
+        [ "${TITLES[$id]}" = "开启 TCP BBR 加速" ] || continue
+        if audit_bbr; then STATUS[$id]=PASS; else STATUS[$id]=FAIL; fi
+        break
+    done
 }
 
 audit_limits() {
@@ -502,7 +509,7 @@ while true; do
     echo "${BLUE}================================================================================${RESET}"
     echo -e "${I_LIST} 待执行清单: ${GREEN}${SUM_IDS%, }${RESET}"
     [ -n "$MSG" ] && { echo -e "${YELLOW}${I_INFO} $MSG${RESET}"; MSG=""; }
-    echo -ne "指令: a=全选 | r=开始修复 | q=返回 | 输入编号 ID 翻转: "
+    echo -ne "指令: a=全选 | r=开始修复 | b=BBR 检查/修复 | q=返回 | 输入编号 ID 翻转: "
     if ! read -r ri; then
         trap - EXIT
         exit 0
@@ -514,6 +521,11 @@ while true; do
             exit 0 
             ;; 
         a|A) for ((i=1; i<=COUNT; i++)); do SELECTED[$i]="TRUE"; done ;;
+        b|B)
+            bbr_settings_menu || true
+            refresh_bbr_audit_status
+            MSG="BBR 状态已更新。"
+            ;;
         r|R) [ -z "$SUM_IDS" ] && { MSG="请先勾选！"; continue; }
             if [ "$has_r" == "TRUE" ]; then echo -ne "${RED}含风险项，确认继续? (yes/no): ${RESET}"; read -r c; [ "$c" != "yes" ] && continue; fi
             check_space || continue

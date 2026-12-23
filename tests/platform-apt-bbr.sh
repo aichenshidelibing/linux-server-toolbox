@@ -344,52 +344,240 @@ echo 'PASS: sysctl and modprobe work without sbin in PATH'
 )
 echo 'PASS: minimal-image dependencies, Debian 12/13 exact ABI repair, Ubuntu extra, depmod and actionable failures'
 
-BBR_SYSCTL_FILE="$TMP/sysctl/bbr.conf"
-BBR_BACKUP_ROOT="$TMP/bbr-backups"
-BBR_MODULE_ROOT="$TMP/no-live-modules" BBR_BOOT_ROOT="$TMP/no-live-boot" BBR_PROC_ROOT="$TMP/no-live-proc"
-SEC_PLATFORM="test"
-bbr_find_tool() { printf '%s\n' "$1"; }
-state_algo=cubic state_qdisc=pfifo_fast available='reno cubic' failure=0 conflict=0 container=none
-sysctl() {
-    case "$*" in
-        '-n net.ipv4.tcp_available_congestion_control') echo "$available";;
-        '-n net.ipv4.tcp_congestion_control') echo "$state_algo";;
-        '-n net.core.default_qdisc') echo "$state_qdisc";;
-        '-w net.core.default_qdisc='*) state_qdisc=${2#*=};;
-        '-w net.ipv4.tcp_congestion_control='*)
-            if [ "$failure" = 1 ] && [[ "$2" == *=bbr* ]]; then return 1; fi
-            state_algo=${2#*=};;
-        *) fail "unexpected sysctl: $*";;
-    esac
-}
-systemd-detect-virt() { echo "$container"; }
-load_installed_bbr_modules() { available='reno cubic bbr bbr2 bbr3'; }
-bbr_persistence_conflicts() { [ "$conflict" = 1 ]; }
-enable_bbr_auto <<< 'ENABLE BBR'
-eq "$state_algo" bbr3 'preferred registered algorithm'
-eq "$state_qdisc" fq 'qdisc'
-grep -q '= bbr3$' "$BBR_SYSCTL_FILE"
-state_algo=bbr
-eq "$(choose_bbr_algorithm)" bbr 'preserve current generic bbr which may be v3'
-state_algo=cubic state_qdisc=pfifo_fast failure=1
-cp "$BBR_SYSCTL_FILE" "$TMP/old-bbr"
-if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'failed sysctl accepted'; fi
-eq "$state_algo" cubic 'runtime algo rollback'
-eq "$state_qdisc" pfifo_fast 'runtime qdisc rollback'
-cmp "$TMP/old-bbr" "$BBR_SYSCTL_FILE"
-printf '# local policy\n' > "$BBR_SYSCTL_FILE"
-if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'BBR overwrote admin configuration'; fi
-grep -Fxq '# local policy' "$BBR_SYSCTL_FILE"
-cp "$TMP/old-bbr" "$BBR_SYSCTL_FILE"
-failure=0 conflict=1
-if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'conflict accepted'; fi
-eq "$state_algo" cubic 'conflict no change'
-conflict=0 container=docker
-if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'container accepted'; fi
-container=none
-load_installed_bbr_modules() { available='reno cubic'; }
-if enable_bbr_auto <<< 'ENABLE BBR' >/dev/null 2>&1; then fail 'missing BBR accepted'; fi
-echo 'PASS: BBR module discovery, selection, persistence, rollback, conflicts, container and unavailable kernel'
+(
+    source "$ROOT/lib/bbr.sh"
+    BBR_FIXTURE="$TMP/bbr-settings"
+    BBR_SYSCTL_FILE="$BBR_FIXTURE/etc/sysctl.d/99-zz-sec-toolbox-bbr.conf"
+    BBR_SYSCTL_DIRS="$BBR_FIXTURE/etc/sysctl.d:$BBR_FIXTURE/run/sysctl.d:$BBR_FIXTURE/usr/local/lib/sysctl.d:$BBR_FIXTURE/usr/lib/sysctl.d:$BBR_FIXTURE/lib/sysctl.d"
+    BBR_SYSCTL_LEGACY_FILE="$BBR_FIXTURE/etc/sysctl.conf"
+    BBR_BACKUP_ROOT="$BBR_FIXTURE/backups" BBR_LOCK_FILE="$BBR_FIXTURE/bbr.lock"
+    BBR_MODULE_ROOT="$BBR_FIXTURE/modules" BBR_BOOT_ROOT="$BBR_FIXTURE/boot" BBR_PROC_ROOT="$BBR_FIXTURE/proc"
+    SEC_PLATFORM='test'
+    ui_info() { printf '%s\n' "$*"; }
+    ui_warn() { printf '%s\n' "$*"; }
+    ui_ok() { printf '%s\n' "$*"; }
+    printf() {
+        if [[ "${1:-}" == '# Managed by sec-toolbox; bbr name is not a version guarantee.'* ]] &&
+           [ -f "$BBR_FIXTURE/state/mode" ] && [ "$(cat "$BBR_FIXTURE/state/mode")" = fail-stage-write ]; then
+            builtin printf 'fixture: no space left writing staged BBR configuration\n' >&2
+            return 1
+        fi
+        builtin printf "$@"
+    }
+    mv() {
+        local destination="${!#}" staged="${*: -2:1}" mode
+        if [ "$destination" = "$BBR_SYSCTL_FILE" ] && [[ "$staged" != *.restore.* ]]; then
+            mode=$(cat "$BBR_FIXTURE/state/mode")
+            printf 'publish BBR configuration\n' >> "$BBR_FIXTURE/mutations.log"
+            if [ "$mode" = fail-publish ]; then printf 'fixture: publish rename denied\n' >&2; return 1; fi
+            command mv "$@" || return 1
+            if [ "$mode" = signal-after-publish ] && [ ! -e "$BBR_FIXTURE/state/signalled" ]; then
+                : > "$BBR_FIXTURE/state/signalled"
+                kill -s "$(cat "$BBR_FIXTURE/state/signal")" "$BASHPID"
+            fi
+        else command mv "$@"; fi
+    }
+    bbr_fixture_reset() {
+        rm -rf "$BBR_FIXTURE"
+        mkdir -p "$BBR_FIXTURE"/{etc,run,usr/local/lib,usr/lib,lib}/sysctl.d "$BBR_FIXTURE/state"
+        printf 'cubic\n' > "$BBR_FIXTURE/state/algo"
+        printf 'pfifo_fast\n' > "$BBR_FIXTURE/state/qdisc"
+        printf 'reno cubic bbr bbr2 bbr3\n' > "$BBR_FIXTURE/state/available"
+        printf 'normal\n' > "$BBR_FIXTURE/state/mode"
+        printf 'none\n' > "$BBR_FIXTURE/state/container"
+        printf 'qdisc fq 0: dev eth0 root refcnt 2\n' > "$BBR_FIXTURE/state/queues"
+        : > "$BBR_FIXTURE/tools.log"
+        : > "$BBR_FIXTURE/mutations.log"
+    }
+    bbr_fixture_managed() {
+        printf '# Managed by sec-toolbox; bbr name is not a version guarantee.\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' > "$BBR_SYSCTL_FILE"
+    }
+    bbr_fixture_unchanged() {
+        eq "$(cat "$BBR_FIXTURE/state/algo")" cubic "$1 algorithm rollback"
+        eq "$(cat "$BBR_FIXTURE/state/qdisc")" pfifo_fast "$1 qdisc rollback"
+        if [ -f "$BBR_FIXTURE/original.conf" ]; then
+            cmp "$BBR_FIXTURE/original.conf" "$BBR_SYSCTL_FILE" || fail "$1 configuration rollback"
+        else
+            [ ! -e "$BBR_SYSCTL_FILE" ] || fail "$1 created a persistent configuration"
+        fi
+        [ -z "$(find "${BBR_SYSCTL_FILE%/*}" -maxdepth 1 -name "${BBR_SYSCTL_FILE##*/}.*" -print)" ] || fail "$1 leaked a staged configuration"
+    }
+    bbr_find_tool() {
+        case "$1" in
+            flock) command -v flock;;
+            sysctl|systemd-detect-virt|tc|modprobe) printf '%s\n' "$1";;
+            *) return 1;;
+        esac
+    }
+    bbr_fixture_sysctl() {
+        local mode key value state
+        mode=$(cat "$BBR_FIXTURE/state/mode")
+        case "$*" in
+            '-n net.ipv4.tcp_available_congestion_control') cat "$BBR_FIXTURE/state/available";;
+            '-n net.ipv4.tcp_congestion_control')
+                state=$(cat "$BBR_FIXTURE/state/algo")
+                if [ "$mode" = mismatch-algo ] && [[ "$state" == bbr* ]]; then printf 'cubic\n'; else printf '%s\n' "$state"; fi;;
+            '-n net.core.default_qdisc')
+                state=$(cat "$BBR_FIXTURE/state/qdisc")
+                if [ "$mode" = mismatch-qdisc ] && [ "$state" = fq ]; then printf 'fq_codel\n'; else printf '%s\n' "$state"; fi;;
+            '-w net.core.default_qdisc='*|'-w net.ipv4.tcp_congestion_control='*)
+                key=${2%%=*}; value=${2#*=}
+                printf '%s\n' "$*" >> "$BBR_FIXTURE/mutations.log"
+                case "$key:$value:$mode" in
+                    net.core.default_qdisc:fq:fail-fq|net.ipv4.tcp_congestion_control:bbr*:fail-algo)
+                        printf 'fixture: write denied for %s\n' "$key" >&2; return 1;;
+                    net.core.default_qdisc:pfifo_fast:rollback-mismatch) return 0;;
+                esac
+                if [ "$key" = net.core.default_qdisc ]; then state=qdisc; else state=algo; fi
+                printf '%s\n' "$value" > "$BBR_FIXTURE/state/$state"
+                if [ "$key:$value" = net.core.default_qdisc:fq ] && [ "$mode" != signal-after-publish ] &&
+                   [ -s "$BBR_FIXTURE/state/signal" ] && [ ! -e "$BBR_FIXTURE/state/signalled" ]; then
+                    : > "$BBR_FIXTURE/state/signalled"
+                    kill -s "$(cat "$BBR_FIXTURE/state/signal")" "$BASHPID"
+                fi;;
+            *) fail "unexpected fixture sysctl: $*";;
+        esac
+    }
+    bbr_run_tool() {
+        local tool="$1"; shift
+        printf '%s %s\n' "$tool" "$*" >> "$BBR_FIXTURE/tools.log"
+        case "$tool" in
+            sysctl) bbr_fixture_sysctl "$@";;
+            flock) command flock "$@";;
+            systemd-detect-virt) cat "$BBR_FIXTURE/state/container";;
+            tc) [ "$*" = '-s qdisc show' ] || fail "unexpected tc call: $*"; cat "$BBR_FIXTURE/state/queues";;
+            *) fail "unexpected settings tool: $tool $*";;
+        esac
+    }
+    prepare_bbr_kernel() { printf 'prepare_bbr_kernel\n' >> "$BBR_FIXTURE/mutations.log"; bbr_available; }
+
+    # Use actual sysctl.d precedence and the real parser, including planned files.
+    bbr_fixture_reset
+    printf 'net.ipv4.tcp_congestion_control = cubic\nnet.core.default_qdisc = fq_codel\n' > "$BBR_FIXTURE/usr/lib/sysctl.d/10-vendor.conf"
+    if bbr_persistence_conflicts bbr3; then fail 'earlier vendor defaults blocked planned BBR'; else eq "$?" 1 'no persistence conflict'; fi
+    bbr_effective_settings boot bbr3 > "$BBR_FIXTURE/effective"
+    grep -Fqx $'net.ipv4.tcp_congestion_control\tbbr3\t'"$BBR_SYSCTL_FILE:3" "$BBR_FIXTURE/effective" || fail 'planned BBR source missing'
+    grep -Fqx $'net.core.default_qdisc\tfq\t'"$BBR_SYSCTL_FILE:2" "$BBR_FIXTURE/effective" || fail 'planned fq source missing'
+    printf 'net.ipv4.tcp_congestion_control = cubic\n' > "$BBR_FIXTURE/run/sysctl.d/zz-later.conf"
+    bbr_persistence_conflicts bbr3 || fail 'later conflicting sysctl.d accepted'
+    [[ "$BBR_CONFLICT_DETAILS" == *zz-later.conf:1* ]] || fail 'conflict source missing'
+    printf -- '# local override\n-net/ipv4/tcp_congestion_control = bbr3\n; local override\nnet/core/default_qdisc = fq\n' > "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    if bbr_persistence_conflicts bbr3; then fail 'same basename priority/slash keys ignored'; fi
+    printf 'net.ipv4.tcp_congestion_control = bbr3 # inline comments are values\nnet.core.default_qdisc = fq\n' > "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    bbr_persistence_conflicts bbr3 || fail 'invalid inline-comment value accepted'
+    printf '/net//ipv4/tcp_congestion_control = cubic\n' > "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    bbr_persistence_conflicts bbr3 || fail 'repeated slash override missed'
+    printf 'net..ipv4.tcp_congestion_control = cubic\n' > "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    bbr_persistence_conflicts bbr3 || fail 'repeated dot override missed'
+    printf 'net/ipv4.tcp_congestion_control = cubic\nnet.ipv4/tcp_congestion_control = cubic\n' > "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    if bbr_persistence_conflicts bbr3; then fail 'literal dots in mixed keys caused false conflict'; fi
+    ln -sf /dev/null "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    if bbr_persistence_conflicts bbr3; then fail 'dev-null mask did not hide vendor settings'; fi
+    printf 'net.ipv4.tcp_congestion_control = cubic\n' > "$BBR_SYSCTL_LEGACY_FILE"
+    bbr_persistence_conflicts bbr3 || fail 'legacy sysctl.conf override accepted'
+    bbr_effective_settings boot bbr3 > "$BBR_FIXTURE/boot-effective"
+    bbr_effective_settings system bbr3 > "$BBR_FIXTURE/system-effective"
+    grep -Fq $'net.ipv4.tcp_congestion_control\tbbr3\t' "$BBR_FIXTURE/boot-effective" || fail 'legacy altered boot profile'
+    grep -Fqx $'net.ipv4.tcp_congestion_control\tcubic\t'"$BBR_SYSCTL_LEGACY_FILE:1" "$BBR_FIXTURE/system-effective" || fail 'legacy final source missing'
+    rm -f "$BBR_SYSCTL_LEGACY_FILE"
+    rm -f "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    printf -- '-net.ipv4.tcp_congestion_control\n' > "$BBR_FIXTURE/etc/sysctl.d/zz-later.conf"
+    bbr_persistence_conflicts bbr3 || fail 'systemd negative exact match accepted'
+    bbr_effective_settings boot bbr3 > "$BBR_FIXTURE/boot-effective"
+    bbr_effective_settings system bbr3 > "$BBR_FIXTURE/system-effective"
+    grep -Fqx $'net.ipv4.tcp_congestion_control\t\t'"$BBR_FIXTURE/etc/sysctl.d/zz-later.conf:1" "$BBR_FIXTURE/boot-effective" || fail 'systemd cancellation did not clear the boot assignment'
+    grep -Fqx $'net.ipv4.tcp_congestion_control\tbbr3\t'"$BBR_SYSCTL_FILE:3" "$BBR_FIXTURE/system-effective" || fail 'procps incorrectly applied systemd cancellation'
+    mkdir "$BBR_FIXTURE/etc/sysctl.d/zz-invalid.conf"
+    if bbr_persistence_conflicts bbr3 > /dev/null 2>&1; then fail 'unreadable configuration accepted'; else eq "$?" 2 'configuration read failure distinguished'; fi
+    echo 'PASS: BBR persistence models filename order, directory masks, planned settings, legacy overrides and read errors'
+
+    bbr_fixture_reset
+    enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/enable.log" 2>&1 || { cat "$BBR_FIXTURE/enable.log"; fail 'BBR enable failed'; }
+    eq "$(cat "$BBR_FIXTURE/state/algo")" bbr3 'preferred registered algorithm'
+    eq "$(cat "$BBR_FIXTURE/state/qdisc")" fq 'default qdisc'
+    grep -q '= bbr3$' "$BBR_SYSCTL_FILE" || fail 'algorithm persistence missing'
+    bbr_settings_healthy || fail 'successful BBR settings not healthy'
+    cp "$BBR_SYSCTL_FILE" "$BBR_FIXTURE/repeated.conf"
+    enable_bbr_auto <<< 'ENABLE BBR' > /dev/null 2>&1 || fail 'repeated enable failed'
+    cmp "$BBR_FIXTURE/repeated.conf" "$BBR_SYSCTL_FILE" || fail 'repeated enable altered persistent values'
+    printf 'bbr\n' > "$BBR_FIXTURE/state/algo"
+    eq "$(choose_bbr_algorithm)" bbr 'preserve existing generic BBR whose generation is unknown'
+    echo 'PASS: BBR selects registered algorithms, verifies persistence and tolerates repeated enablement'
+
+    for failure_mode in fail-stage-write fail-publish fail-fq fail-algo mismatch-qdisc mismatch-algo; do
+        for original in absent managed; do
+            bbr_fixture_reset
+            if [ "$original" = managed ]; then bbr_fixture_managed; cp "$BBR_SYSCTL_FILE" "$BBR_FIXTURE/original.conf"; fi
+            printf '%s\n' "$failure_mode" > "$BBR_FIXTURE/state/mode"
+            if enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/failure.log" 2>&1; then fail "$failure_mode ($original) accepted"; fi
+            bbr_fixture_unchanged "$failure_mode ($original)"
+        done
+    done
+    bbr_fixture_reset
+    mkdir -p "$BBR_FIXTURE/manual-backup"
+    printf 'bbr3\n' > "$BBR_FIXTURE/state/algo"
+    printf 'fq\n' > "$BBR_FIXTURE/state/qdisc"
+    printf 'rollback-mismatch\n' > "$BBR_FIXTURE/state/mode"
+    if rollback_bbr "$BBR_FIXTURE/manual-backup" cubic pfifo_fast > "$BBR_FIXTURE/rollback.log" 2>&1; then fail 'rollback readback mismatch accepted'; fi
+    echo 'PASS: BBR staging/rename/write failures and readback mismatches restore runtime/configuration and verify rollback'
+
+    for signal_mode in normal signal-after-publish; do
+        for signal in HUP INT TERM; do
+            bbr_fixture_reset
+            bbr_fixture_managed
+            cp "$BBR_SYSCTL_FILE" "$BBR_FIXTURE/original.conf"
+            printf '%s\n' "$signal_mode" > "$BBR_FIXTURE/state/mode"
+            printf '%s\n' "$signal" > "$BBR_FIXTURE/state/signal"
+            if enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/signal.log" 2>&1; then fail "$signal ($signal_mode) interruption accepted"; else signal_status=$?; fi
+            case "$signal" in HUP) expected_status=129;; INT) expected_status=130;; TERM) expected_status=143;; esac
+            eq "$signal_status" "$expected_status" "$signal ($signal_mode) exit status"
+            bbr_fixture_unchanged "$signal ($signal_mode) interruption"
+            command flock -n "$BBR_LOCK_FILE" -c true || fail "$signal ($signal_mode) leaked the BBR lock"
+        done
+    done
+    bbr_fixture_reset
+    exec 9> "$BBR_LOCK_FILE"
+    command flock -n 9 || fail 'fixture lock unavailable'
+    if enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/locked.log" 2>&1; then fail 'concurrent BBR operation accepted'; fi
+    [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'lock contention performed mutations'
+    bbr_fixture_unchanged 'lock contention'
+    exec 9>&-
+    enable_bbr_auto <<< 'ENABLE BBR' > /dev/null 2>&1 || fail 'released BBR lock cannot be reused'
+    echo 'PASS: BBR HUP/INT/TERM rollback cleans staged files and locks prevent concurrent writes'
+
+    bbr_fixture_reset
+    printf '# local policy\n' > "$BBR_SYSCTL_FILE"
+    cp "$BBR_SYSCTL_FILE" "$BBR_FIXTURE/original.conf"
+    if enable_bbr_auto <<< 'ENABLE BBR' > /dev/null 2>&1; then fail 'BBR overwrote administrator configuration'; fi
+    bbr_fixture_unchanged 'administrator configuration'
+    bbr_fixture_reset
+    printf 'net.ipv4.tcp_congestion_control = cubic\n' > "$BBR_FIXTURE/etc/sysctl.d/zz-local.conf"
+    if enable_bbr_auto <<< 'ENABLE BBR' > /dev/null 2>&1; then fail 'persistent conflict accepted'; fi
+    bbr_fixture_unchanged 'persistent conflict'
+    bbr_fixture_reset
+    printf 'docker\n' > "$BBR_FIXTURE/state/container"
+    if enable_bbr_auto <<< 'ENABLE BBR' > /dev/null 2>&1; then fail 'container accepted'; fi
+    [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'container performed mutations'
+    bbr_fixture_unchanged 'container guard'
+    bbr_fixture_reset
+    printf 'reno cubic\n' > "$BBR_FIXTURE/state/available"
+    if enable_bbr_auto <<< 'ENABLE BBR' > /dev/null 2>&1; then fail 'unregistered BBR accepted'; fi
+    bbr_fixture_unchanged 'unregistered BBR'
+    echo 'PASS: BBR guards administrator files, later overrides, containers and missing algorithms'
+
+    bbr_fixture_reset
+    printf 'qdisc mq 0: dev eth0 root\nqdisc fq 0: dev eth0 parent :1\nqdisc noqueue 0: dev lo root\n' > "$BBR_FIXTURE/state/queues"
+    bbr_diagnose > "$BBR_FIXTURE/diagnose.log" 2>&1 || fail 'read-only BBR diagnosis failed'
+    grep -q 'qdisc mq ' "$BBR_FIXTURE/diagnose.log" || fail 'multi-queue status omitted'
+    grep -q 'qdisc noqueue ' "$BBR_FIXTURE/diagnose.log" || fail 'virtual noqueue status omitted'
+    [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'diagnosis modified runtime or installed tools'
+    if grep -Eq '^(modprobe|apt-get|sysctl -w|flock) ' "$BBR_FIXTURE/tools.log"; then fail 'diagnosis used a mutating tool'; fi
+    bbr_fixture_unchanged 'read-only diagnosis'
+    bbr_settings_menu <<< $'1\n0' > "$BBR_FIXTURE/menu.log" 2>&1 || fail 'BBR settings menu failed'
+    grep -q 'qdisc mq ' "$BBR_FIXTURE/menu.log" || fail 'BBR settings menu did not run diagnosis'
+    [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'diagnostic menu modified runtime'
+    echo 'PASS: BBR diagnosis/menu are read-only and display mq/noqueue interfaces'
+)
 
 # Installer downloads only the adapter chosen by OS detection.
 (

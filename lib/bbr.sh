@@ -7,6 +7,9 @@ BBR_TOOL_PATH="${BBR_TOOL_PATH:-/usr/sbin:/sbin:/usr/bin:/bin}"
 BBR_MODULE_ROOT="${BBR_MODULE_ROOT:-/lib/modules}"
 BBR_BOOT_ROOT="${BBR_BOOT_ROOT:-/boot}"
 BBR_PROC_ROOT="${BBR_PROC_ROOT:-/proc}"
+BBR_SYSCTL_DIRS="${BBR_SYSCTL_DIRS:-/etc/sysctl.d:/run/sysctl.d:/usr/local/lib/sysctl.d:/usr/lib/sysctl.d:/lib/sysctl.d}"
+BBR_SYSCTL_LEGACY_FILE="${BBR_SYSCTL_LEGACY_FILE:-/etc/sysctl.conf}"
+BBR_LOCK_FILE="${BBR_LOCK_FILE:-/run/lock/sec-toolbox-bbr.lock}"
 
 # Non-login root shells can omit sbin. Resolve only the required tools.
 bbr_find_tool() {
@@ -180,32 +183,217 @@ choose_bbr_algorithm() {
     printf '%s\n' "${variants%%$'\n'*}"
 }
 
-bbr_persistence_conflicts() {
-    local variant="$1" file
-    BBR_CONFLICT_FILE=""
-    for file in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
-        [ -f "$file" ] || continue
-        [ "$file" = "$BBR_SYSCTL_FILE" ] && continue
-        awk -v desired="$variant" '
-            /^[ \t]*[#;]/ { next }
-            { line=$0; sub(/[ \t]*[#;].*/,"",line); gsub(/\//,".",line); split(line,a,"="); gsub(/[ \t]/,"",a[1]); gsub(/[ \t]/,"",a[2]); sub(/^-/,"",a[1]);
-              if ((a[1]=="net.ipv4.tcp_congestion_control" && a[2]!=desired) || (a[1]=="net.core.default_qdisc" && a[2]!="fq")) bad=1 }
-            END { exit !bad }
-        ' "$file" && { BBR_CONFLICT_FILE="$file"; return 0; }
+# Same basenames are masked by the first directory; the remaining files are
+# applied in filename order. Include a planned managed file before it exists.
+bbr_config_files() {
+    local planned="${1:-}" directory file name
+    local -a directories=()
+    local -A selected=()
+    IFS=: read -r -a directories <<< "$BBR_SYSCTL_DIRS"
+    for directory in "${directories[@]}"; do
+        [ -n "$directory" ] || continue
+        for file in "$directory"/*.conf "$BBR_SYSCTL_FILE"; do
+            [ "${file%/*}" = "$directory" ] || continue
+            if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+                [ -n "$planned" ] && [ "$file" = "$BBR_SYSCTL_FILE" ] || continue
+            fi
+            name=${file##*/}
+            [[ "$file" != *$'\n'* && "$file" != *$'\t'* ]] || return 1
+            [ -z "${selected[$name]+present}" ] || continue
+            selected["$name"]="$file"
+        done
     done
-    return 1
+    [ "${#selected[@]}" -gt 0 ] || return 0
+    while IFS= read -r name; do printf '%s\n' "${selected[$name]}"; done < <(printf '%s\n' "${!selected[@]}" | LC_ALL=C sort)
+}
+
+bbr_read_assignments() {
+    local file="$1" profile="${2:-boot}"
+    # A /dev/null symlink masks a vendor file without providing assignments.
+    if [ -L "$file" ] && [ "$(readlink -f -- "$file")" = /dev/null ]; then return 0; fi
+    [ -f "$file" ] && [ -r "$file" ] || { printf '无法读取 sysctl 配置: %s\n' "$file" >&2; return 1; }
+    LC_ALL=C awk -v profile="$profile" '
+        function normalized_key(key, dot, slash, result, i, char) {
+            dot=index(key,"."); slash=index(key,"/")
+            # The first separator controls dot/slash swapping, just as sysctl
+            # does. A dot after the first slash is a literal filename byte.
+            if (dot && (!slash || dot<slash)) {
+                result=""
+                for (i=1; i<=length(key); i++) {
+                    char=substr(key,i,1)
+                    result=result (char=="." ? "/" : (char=="/" ? "." : char))
+                }
+                key=result
+            }
+            gsub(/\/+/,"/",key); sub(/^\//,"",key); sub(/\/$/,"",key)
+            if (key=="net/ipv4/tcp_congestion_control") return "net.ipv4.tcp_congestion_control"
+            if (key=="net/core/default_qdisc") return "net.core.default_qdisc"
+            return ""
+        }
+        /^[ \t]*[#;]/ { next }
+        {
+            text=$0
+            equal=index(text,"=")
+            if (equal) { key=substr(text,1,equal-1); value=substr(text,equal+1) }
+            else {
+                # systemd negative exact matches cancel a previous assignment.
+                if (profile!="boot" || text !~ /^[ \t]*-/) next
+                key=text; value=""
+            }
+            gsub(/^[ \t]+|[ \t\r]+$/,"",key)
+            gsub(/^[ \t]+|[ \t\r]+$/,"",value)
+            gsub(/\t/," ",value)
+            sub(/^-/ ,"",key)
+            if (profile=="boot") sub(/^[ \t]+/,"",key)
+            key=normalized_key(key)
+            if (key=="net.ipv4.tcp_congestion_control" || key=="net.core.default_qdisc")
+                printf "%s\t%s\t%s:%d\n", key,value,FILENAME,FNR
+        }
+    ' "$file"
+}
+
+# boot: systemd-sysctl/sysctl.d; system: procps sysctl --system additionally
+# reads sysctl.conf last. Model both without ever reapplying unrelated settings.
+bbr_effective_settings() {
+    local profile="$1" planned="${2:-}" files file records="" part
+    case "$profile" in boot|system) ;; *) return 1;; esac
+    files=$(bbr_config_files "$planned") || return 1
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        if [ -n "$planned" ] && [ "$file" = "$BBR_SYSCTL_FILE" ]; then
+            part=$(printf 'net.core.default_qdisc\tfq\t%s:2\nnet.ipv4.tcp_congestion_control\t%s\t%s:3' "$file" "$planned" "$file")
+        else
+            part=$(bbr_read_assignments "$file" "$profile") || return 1
+        fi
+        records+="$part"$'\n'
+    done <<< "$files"
+    if [ "$profile" = system ] && { [ -e "$BBR_SYSCTL_LEGACY_FILE" ] || [ -L "$BBR_SYSCTL_LEGACY_FILE" ]; }; then
+        part=$(bbr_read_assignments "$BBR_SYSCTL_LEGACY_FILE" system) || return 1
+        records+="$part"$'\n'
+    fi
+    printf '%s' "$records" | awk -F '\t' '
+        NF>=3 { value[$1]=$2; source[$1]=$3 }
+        END {
+            key="net.ipv4.tcp_congestion_control"; printf "%s\t%s\t%s\n",key,value[key],(key in source ? source[key] : "未配置")
+            key="net.core.default_qdisc"; printf "%s\t%s\t%s\n",key,value[key],(key in source ? source[key] : "未配置")
+        }
+    '
+}
+
+bbr_persistence_conflicts() {
+    local variant="$1" profile settings bad
+    BBR_CONFLICT_DETAILS=""
+    for profile in boot system; do
+        settings=$(bbr_effective_settings "$profile" "$variant") || return 2
+        bad=$(printf '%s\n' "$settings" | awk -F '\t' -v desired="$variant" '
+            ($1=="net.ipv4.tcp_congestion_control" && $2!=desired) ||
+            ($1=="net.core.default_qdisc" && $2!="fq") { printf "%s = %s (%s)\n",$1,($2=="" ? "未配置" : $2),$3 }
+        ')
+        if [ -n "$bad" ]; then
+            BBR_CONFLICT_DETAILS+="[$profile] $bad"$'\n'
+        fi
+    done
+    [ -n "$BBR_CONFLICT_DETAILS" ] || return 1
+    return 0
+}
+
+bbr_settings_healthy() {
+    local current qdisc variants profile settings
+    current=$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || return 1
+    case "$current" in bbr|bbr2|bbr3) ;; *) return 1;; esac
+    variants=$(available_bbr_variants) || return 1
+    grep -Fxq "$current" <<< "$variants" || return 1
+    qdisc=$(bbr_sysctl -n net.core.default_qdisc 2>/dev/null) || return 1
+    [ "$qdisc" = fq ] || return 1
+    for profile in boot system; do
+        settings=$(bbr_effective_settings "$profile") || return 1
+        printf '%s\n' "$settings" | awk -F '\t' -v desired="$current" '
+            $1=="net.ipv4.tcp_congestion_control" && $2==desired { cc=1 }
+            $1=="net.core.default_qdisc" && $2=="fq" { fq=1 }
+            END { exit !(cc && fq) }
+        ' || return 1
+    done
+}
+
+bbr_diagnose() {
+    local profile settings current qdisc config queues
+    ui_info 'BBR 检查（只读，不安装软件、不加载模块、不修改参数）'
+    show_bbr_status
+    config=$(bbr_kernel_config || true)
+    [ -z "$config" ] || ui_info "内核 CONFIG_TCP_CONG_BBR: $config"
+    current=$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+    qdisc=$(bbr_sysctl -n net.core.default_qdisc 2>/dev/null || true)
+    ui_info "新建 TCP 连接的默认算法: ${current:-无法读取}；默认队列: ${qdisc:-无法读取}"
+    for profile in boot system; do
+        if settings=$(bbr_effective_settings "$profile"); then
+            ui_info "持久配置 [$profile]（值及最终来源；boot=开机，system=sysctl --system）:"
+            printf '%s\n' "$settings" | awk -F '\t' '{ printf "  %s = %s  [%s]\n",$1,($2=="" ? "未配置" : $2),$3 }'
+        else
+            ui_warn "无法完整读取 [$profile] 配置，请先处理上面的文件错误。"
+        fi
+    done
+    if bbr_settings_healthy; then ui_ok 'BBR 默认算法、fq 默认值与持久配置一致。'
+    else ui_warn 'BBR 运行值或持久配置尚未通过检查，可选择“启用/修复”查看原因并处理。'; fi
+    if bbr_find_tool tc >/dev/null; then
+        if queues=$(bbr_run_tool tc -s qdisc show 2>&1); then
+            ui_info '实际接口队列:'
+            printf '%s\n' "${queues:-未列出队列}"
+        else ui_warn "无法读取实际队列: $queues"; fi
+    else ui_warn '缺少 tc（iproute2），暂时无法读取实际接口队列。'; fi
+    ui_warn 'mq 多队列需看叶子队列；虚拟接口可能是 noqueue，不能仅凭根队列名称认定 BBR 失败。'
+    ui_warn '默认值不追溯修改已有连接；已有监听器也可能沿用原算法。现有网卡队列不会被本工具替换。'
+    return 0
+}
+
+bbr_settings_menu() {
+    local choice
+    while true; do
+        printf '\nBBR 设置\n  1) 检查运行、持久配置与实际队列（只读）\n  2) 启用/修复 BBR 默认设置\n  0) 返回\n'
+        read -rp '请选择: ' choice || return 0
+        case "$choice" in
+            1) bbr_diagnose ;;
+            2) enable_bbr_auto || true ;;
+            0|q|Q) return 0 ;;
+            *) ui_warn '请输入 1、2 或 0。' ;;
+        esac
+    done
 }
 
 rollback_bbr() {
-    local backup="$1" old_algo="$2" old_qdisc="$3" failed=0
+    local backup="$1" old_algo="$2" old_qdisc="$3" failed=0 restore_tmp=""
     bbr_sysctl -w "net.ipv4.tcp_congestion_control=$old_algo" >/dev/null 2>&1 || failed=1
     bbr_sysctl -w "net.core.default_qdisc=$old_qdisc" >/dev/null 2>&1 || failed=1
-    if [ -f "$backup/config" ]; then cp -p "$backup/config" "$BBR_SYSCTL_FILE" || failed=1; else rm -f "$BBR_SYSCTL_FILE" || failed=1; fi
+    [ "$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "$old_algo" ] || failed=1
+    [ "$(bbr_sysctl -n net.core.default_qdisc 2>/dev/null)" = "$old_qdisc" ] || failed=1
+    if [ -f "$backup/config" ]; then
+        restore_tmp=$(mktemp "${BBR_SYSCTL_FILE}.restore.XXXXXX") || failed=1
+        if [ -n "$restore_tmp" ]; then
+            if ! cp -p -- "$backup/config" "$restore_tmp" || ! mv -fT -- "$restore_tmp" "$BBR_SYSCTL_FILE"; then failed=1; fi
+            rm -f -- "$restore_tmp" || failed=1
+        fi
+    else rm -f -- "$BBR_SYSCTL_FILE" || failed=1; fi
     [ "$failed" -eq 0 ] || { ui_fail "BBR 回滚不完整，请检查 $backup。"; return 1; }
 }
 
-enable_bbr_auto() {
-    local variant old_algo old_qdisc backup tmp virt="" answer runtime_error
+enable_bbr_auto() (
+    local variant old_algo old_qdisc backup tmp="" virt="" answer runtime_error conflict_result lock_fd armed=0
+    # A subshell keeps these traps and the lock private to this operation.
+    bbr_finish_transaction() {
+        local result=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        [ -z "$tmp" ] || rm -f -- "$tmp" || result=1
+        if [ "$armed" = 1 ]; then
+            if rollback_bbr "$backup" "$old_algo" "$old_qdisc"; then
+                ui_warn "BBR 操作未完成，已恢复运行值和原配置；日志及备份: $backup"
+            else result=1; fi
+        fi
+        exit "$result"
+    }
+    trap bbr_finish_transaction EXIT
+    trap 'ui_warn "BBR 操作收到 HUP，正在回滚。"; exit 129' HUP
+    trap 'ui_warn "BBR 操作收到 INT，正在回滚。"; exit 130' INT
+    trap 'ui_warn "BBR 操作收到 TERM，正在回滚。"; exit 143' TERM
     if bbr_find_tool systemd-detect-virt >/dev/null; then virt=$(bbr_run_tool systemd-detect-virt --container 2>/dev/null || true); fi
     if [[ -n "$virt" && "$virt" != none ]]; then
         ui_fail "检测到容器 ($virt)，拒绝修改共享内核的 BBR；请在宿主机配置。"; return 1
@@ -214,6 +402,11 @@ enable_bbr_auto() {
     ui_warn "将加载 BBR 并设置默认算法/fq；必要时安装 procps/kmod 或修复当前内核的精确模块包，不更换内核、不重启。"
     read -rp '输入 ENABLE BBR 确认: ' answer || return 1
     [ "$answer" = 'ENABLE BBR' ] || return 1
+    bbr_find_tool flock >/dev/null || { ui_fail '缺少 flock（util-linux），无法安全串行执行 BBR 设置。'; return 1; }
+    [ ! -L "$BBR_LOCK_FILE" ] && { [ ! -e "$BBR_LOCK_FILE" ] || [ -f "$BBR_LOCK_FILE" ]; } || return 1
+    mkdir -p -- "${BBR_LOCK_FILE%/*}" || return 1
+    exec {lock_fd}>"$BBR_LOCK_FILE" || return 1
+    bbr_run_tool flock -n "$lock_fd" || { ui_fail '另一个 BBR 设置任务正在运行，请等待完成。'; return 1; }
     prepare_bbr_kernel || return 1
     variant=$(choose_bbr_algorithm) || { bbr_explain_unavailable; return 1; }
     [ ! -L "$BBR_SYSCTL_FILE" ] || { ui_fail "BBR 配置为符号链接，请手动处理。"; return 1; }
@@ -222,7 +415,15 @@ enable_bbr_auto() {
         ui_fail "现有配置非本工具托管，未覆盖: $BBR_SYSCTL_FILE"
         return 1
     fi
-    if bbr_persistence_conflicts "$variant"; then ui_fail "BBR 已可用，但 ${BBR_CONFLICT_FILE:-已有 sysctl 文件} 包含冲突的算法/队列设置，未覆盖该配置。"; return 1; fi
+    if bbr_persistence_conflicts "$variant"; then
+        ui_fail '内核已支持 BBR，但以下最终生效的外部配置会覆盖本次设置:'
+        printf '%s' "$BBR_CONFLICT_DETAILS" >&2
+        ui_warn '请检查所列文件的对应行；本工具不会覆盖外部配置。处理后可重新选择启用/修复。'
+        return 1
+    else
+        conflict_result=$?
+        [ "$conflict_result" = 1 ] || { ui_fail '无法完整检查持久配置，未修改运行值。'; return 1; }
+    fi
     old_algo=$(bbr_sysctl -n net.ipv4.tcp_congestion_control) || return 1
     old_qdisc=$(bbr_sysctl -n net.core.default_qdisc) || { ui_fail '无法读取默认队列接口，未修改配置；请检查内核网络调度和权限。'; return 1; }
     [ ! -L "$BBR_BACKUP_ROOT" ] || return 1
@@ -232,14 +433,18 @@ enable_bbr_auto() {
     printf 'algorithm=%s\nqdisc=%s\n' "$old_algo" "$old_qdisc" > "$backup/runtime" || return 1
     [ ! -e "$BBR_SYSCTL_FILE" ] || cp -p "$BBR_SYSCTL_FILE" "$backup/config" || return 1
     tmp=$(mktemp "${BBR_SYSCTL_FILE}.XXXXXX") || return 1
-    if ! printf '# Managed by sec-toolbox; bbr name is not a version guarantee.\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = %s\n' "$variant" > "$tmp" || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$BBR_SYSCTL_FILE"; then rm -f "$tmp"; return 1; fi
+    if ! printf '# Managed by sec-toolbox; bbr name is not a version guarantee.\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = %s\n' "$variant" > "$tmp" || ! chmod 644 "$tmp"; then return 1; fi
     runtime_error="$backup/apply.log"
+    armed=1
     if ! bbr_sysctl -w net.core.default_qdisc=fq >"$runtime_error" 2>&1 || ! bbr_sysctl -w "net.ipv4.tcp_congestion_control=$variant" >>"$runtime_error" 2>&1 || [ "$(bbr_sysctl -n net.core.default_qdisc 2>/dev/null)" != fq ] || [ "$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "$variant" ]; then
-        rollback_bbr "$backup" "$old_algo" "$old_qdisc" || return 1
-        ui_fail "BBR 配置失败，已恢复原配置；实际 sysctl 错误:"
+        ui_fail 'BBR 参数应用或读回验证失败；实际 sysctl 日志:'
         cat "$runtime_error" >&2
         return 1
     fi
-    ui_ok "已启用当前内核算法 $variant；备份: $backup"
-    ui_warn "default_qdisc 只设置默认值；可用 tc -s qdisc show 检查实际队列。"
-}
+    mv -fT -- "$tmp" "$BBR_SYSCTL_FILE" || return 1
+    tmp=""
+    bbr_settings_healthy || { ui_fail '提交后的运行值与持久配置验证失败，正在恢复。'; return 1; }
+    armed=0
+    ui_ok "新建 TCP 连接的默认算法已设为 $variant，fq 默认值及持久配置验证通过；备份: $backup"
+    ui_warn '已有连接和监听器可能沿用原算法；进入 BBR 检查可查看实际网卡队列。'
+)
