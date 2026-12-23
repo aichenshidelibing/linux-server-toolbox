@@ -302,5 +302,72 @@ echo 'PASS: new hardening installs fetch the Fail2ban library and only the selec
     eq "$(cat "$TMP/miscellaneous-menu")" $'docker\nmirror\nplan\nswap\ncertificate' 'renamed menu routes all existing actions'
 )
 echo 'PASS: renamed Miscellaneous menu retains Docker, Swap, and certificate actions'
+
+(
+    # WARP repository setup is serialized and transactional across APT failure.
+    source "$ROOT/network-acceleration.sh"
+    warp_read_os_release() { ID=debian VERSION_CODENAME=bookworm; }
+    warp_fixture() {
+        local name=$1
+        WARP_APT_KEYRING="$TMP/warp-$name/keyring.gpg"
+        WARP_APT_REPO_FILE="$TMP/warp-$name/cloudflare.list"
+        WARP_LOCK_FILE="$TMP/warp-$name/install.lock"
+        mkdir -p "$TMP/warp-$name"
+    }
+    curl() {
+        local output= arg
+        while [ "$#" -gt 0 ]; do
+            arg=$1
+            if [ "$arg" = -o ]; then output=$2; shift 2; else shift; fi
+        done
+        printf 'public-key-fixture\n' > "$output"
+    }
+    gpg() {
+        local output=
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = --output ]; then output=$2; shift 2; else shift; fi
+        done
+        printf 'dearmored-key-fixture\n' > "$output"
+    }
+    apt-get() {
+        case "$1:${WARP_APT_TEST_MODE:-success}" in
+            update:update-failure|install:install-failure) return 1 ;;
+            *) return 0 ;;
+        esac
+    }
+    install() { cp "${@: -2:1}" "${@: -1}"; }
+    detect_warp() { return 0; }
+
+    warp_fixture update-failure
+    WARP_APT_TEST_MODE=update-failure
+    if warp_install_official >/dev/null 2>&1; then fail 'WARP APT update failure accepted'; fi
+    [ ! -e "$WARP_APT_REPO_FILE" ] && [ ! -e "$WARP_APT_KEYRING" ] || fail 'APT update failure left WARP files'
+
+    warp_fixture install-failure
+    WARP_APT_TEST_MODE=install-failure
+    if warp_install_official >/dev/null 2>&1; then fail 'WARP package install failure accepted'; fi
+    [ ! -e "$WARP_APT_REPO_FILE" ] && [ ! -e "$WARP_APT_KEYRING" ] || fail 'package install failure left WARP files'
+    WARP_APT_TEST_MODE=success
+    warp_install_official >/dev/null || fail 'WARP could not retry after package install failure'
+    [ -f "$WARP_APT_REPO_FILE" ] && [ -f "$WARP_APT_KEYRING" ] || fail 'successful WARP retry did not retain repository files'
+
+    warp_fixture locked
+    exec 9>"$WARP_LOCK_FILE"
+    flock -n 9 || fail 'could not hold WARP test lock'
+    if warp_install_official >/dev/null 2>&1; then fail 'concurrent WARP install was not rejected'; fi
+    [ ! -e "$WARP_APT_REPO_FILE" ] && [ ! -e "$WARP_APT_KEYRING" ] || fail 'locked WARP attempt wrote files'
+    exec 9>&-
+
+    warp_fixture success
+    WARP_APT_TEST_MODE=success
+    warp_install_official >/dev/null
+    [ -f "$WARP_APT_REPO_FILE" ] && [ -f "$WARP_APT_KEYRING" ] || fail 'successful WARP install did not retain repository files'
+    warp_fixture existing
+    printf 'administrator source\n' > "$WARP_APT_REPO_FILE"
+    cp "$WARP_APT_REPO_FILE" "$TMP/warp-existing-before"
+    if warp_install_official >/dev/null 2>&1; then fail 'pre-existing WARP source was overwritten'; fi
+    cmp "$TMP/warp-existing-before" "$WARP_APT_REPO_FILE" || fail 'pre-existing WARP source changed'
+)
+echo 'PASS: WARP source/keyring lock, install-failure cleanup, success retention and existing-file protection'
 for file in "$ROOT/miscellaneous.sh" "$ROOT/lib/docker.sh" "$ROOT/lib/swap.sh" "$ROOT/install.sh"; do bash -n "$file"; done
 echo 'All Miscellaneous tests passed.'

@@ -24,6 +24,10 @@ ui_fail() { echo -e "${RED}${I_FAIL} $*${RESET}"; }
 
 SEC_GITHUB_ACCEL_DIR="${SEC_GITHUB_ACCEL_DIR:-/etc/sec-toolbox}"
 SEC_GITHUB_ACCEL_FILE="${SEC_GITHUB_ACCEL_FILE:-$SEC_GITHUB_ACCEL_DIR/github-mirrors}"
+WARP_APT_KEYRING="${WARP_APT_KEYRING:-/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg}"
+WARP_APT_REPO_FILE="${WARP_APT_REPO_FILE:-/etc/apt/sources.list.d/cloudflare-client.list}"
+WARP_LOCK_FILE="${WARP_LOCK_FILE:-/run/lock/sec-toolbox-warp.lock}"
+warp_read_os_release() { . /etc/os-release; }
 
 # 推荐的 GitHub 加速镜像列表（可被覆盖）
 SEC_GITHUB_MIRRORS_DEFAULT=(
@@ -147,16 +151,23 @@ warp_install_official() (
     ui_info "添加 Cloudflare 官方 APT 源..."
     command -v apt-get >/dev/null 2>&1 || { ui_fail "未找到 apt-get。"; return 1; }
     command -v gpg >/dev/null 2>&1 || { ui_fail "缺少 gpg，请先安装 gnupg。"; return 1; }
+    command -v flock >/dev/null 2>&1 || { ui_fail "缺少 flock，请先安装 util-linux。"; return 1; }
     # 官方源的 suite 是发行版代号 (bookworm/noble 等)，不是 debian/ubuntu。
-    . /etc/os-release
+    warp_read_os_release || { ui_fail "无法读取系统发行版信息。"; return 1; }
     case "${ID:-}" in
         debian|ubuntu) ;;
         *) ui_fail "当前系统非 Debian/Ubuntu，无法通过 APT 安装官方 WARP。"; return 1 ;;
     esac
     local codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
     [[ "$codename" =~ ^[a-z][a-z0-9-]*$ ]] || { ui_fail "无法识别发行版代号。"; return 1; }
-    local keyring="/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg" tmp
-    local repo=/etc/apt/sources.list.d/cloudflare-client.list keep=0
+    [ ! -L "$WARP_LOCK_FILE" ] && { [ ! -e "$WARP_LOCK_FILE" ] || [ -f "$WARP_LOCK_FILE" ]; } || {
+        ui_fail "WARP 安装锁路径不安全，已停止。"
+        return 1
+    }
+    exec 8>"$WARP_LOCK_FILE" || return 1
+    flock -n 8 || { ui_warn "已有 WARP 安装正在运行，请稍后重试。"; return 1; }
+    local keyring="$WARP_APT_KEYRING" tmp
+    local repo="$WARP_APT_REPO_FILE" keep=0
     if [ -e "$repo" ] || [ -L "$repo" ] || [ -e "$keyring" ] || [ -L "$keyring" ]; then
         ui_fail "已存在 Cloudflare 仓库或密钥，请先核对，未覆盖。"; return 1
     fi
@@ -177,11 +188,13 @@ warp_install_official() (
     printf 'deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s main\n' "$keyring" "$codename" \
         > "$repo" || return 1
     apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=2 || return 1
-    keep=1
     apt-get install -y --no-remove cloudflare-warp || {
         ui_fail "官方 WARP 安装失败，请检查该发行版代号是否受支持。"
         return 1
     }
+    # Retain only a repository that installed the package successfully; the
+    # EXIT trap removes our new source/keyring on every earlier failure.
+    keep=1
     detect_warp
 )
 
