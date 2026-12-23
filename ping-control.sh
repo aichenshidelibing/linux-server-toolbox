@@ -155,28 +155,27 @@ apply_ufw_ping() {
     cp -p "$UFW_RULES" "$backup" || { rm -f "$tmp" "$backup"; return 1; }
     # 只管理 IPv4 Echo；规则必须位于已有 ACCEPT 之前，且重复应用不重复插入。
     if ! awk -v mode="$mode" -v marker="$UFW_PING_MARKER" -v rule="$UFW_PING_RULE" '
-        $0 == marker {
-            saved_marker=$0
-            if (getline > 0) {
-                saved_rule=$0
-                if (saved_rule == rule) {
-                    if (mode == "block") { print saved_marker; print saved_rule; inserted=1 }
+        {
+            if (pending_marker) {
+                pending_marker=0
+                if ($0 == rule) {
+                    if (mode == "block" && !inserted) { print marker; print rule; inserted=1 }
                     next
                 }
-                print saved_marker
-                print saved_rule
-                next
+                print marker
             }
-            print saved_marker
-            next
+            if ($0 == marker) { pending_marker=1; next }
+            if (!inserted && /^-A ufw-before-input[[:space:]]/ && mode=="block") {
+                print marker
+                print rule
+                inserted=1
+            }
+            print
         }
-        !inserted && /^-A ufw-before-input[[:space:]]/ && mode=="block" {
-            print marker
-            print rule
-            inserted=1
+        END {
+            if (pending_marker) print marker
+            if (mode=="block" && !inserted) exit 1
         }
-        { print }
-        END { if (mode=="block" && !inserted) exit 1 }
     ' "$UFW_RULES" > "$tmp" || ! cat "$tmp" > "$UFW_RULES" || ! ufw reload >/dev/null 2>&1; then
         cp -p "$backup" "$UFW_RULES"
         ufw reload >/dev/null 2>&1 || true

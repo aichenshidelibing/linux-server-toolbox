@@ -96,6 +96,20 @@ echo 'PASS: main menu routes local server and preserves existing control numbers
 )
 echo 'PASS: local self check catches syntax errors in the standalone module'
 
+(
+    source "$ROOT/install.sh"
+    mkdir -p "$TMP/self-check-awk/lib"
+    cd "$TMP/self-check-awk"
+    printf 'BEGIN { print "valid AWK fixture" }\n' > lib/apt-rewrite.awk
+    self_check <<< x > "$TMP/self-check-awk-valid"
+    grep -q '检查 lib/apt-rewrite.awk' "$TMP/self-check-awk-valid" || fail 'self check missed APT AWK component'
+    grep -q '自检完成' "$TMP/self-check-awk-valid" || fail 'self check ran valid AWK as Bash'
+    printf 'BEGIN {\n' > lib/apt-rewrite.awk
+    self_check <<< x > "$TMP/self-check-awk-invalid"
+    grep -q '发现语法错误' "$TMP/self-check-awk-invalid" || fail 'self check accepted malformed APT AWK component'
+)
+echo 'PASS: local self check validates APT AWK separately from Bash components'
+
 # An empty input stream must return promptly instead of redrawing menus forever.
 for menu in main_menu menu_download; do
     timeout 3 bash -c '

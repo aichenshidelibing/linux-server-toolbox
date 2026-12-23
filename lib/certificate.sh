@@ -14,7 +14,7 @@ CERT_ACME_VERSION=3.1.7
 
 certificate_require_commands() {
     local command_name
-    for command_name in curl getent ss flock python3 hostname ip awk sort sed grep tr stat mktemp bash; do
+    for command_name in curl getent ss flock python3 hostname ip awk sort sed grep tr stat mktemp bash openssl sha256sum; do
         command -v "$command_name" >/dev/null 2>&1 || {
             ui_fail "缺少 $command_name，无法安全申请证书。"
             return 1
@@ -155,7 +155,8 @@ certificate_install_acme() {
     chmod 700 "$script" || { rm -rf -- "$work"; return 1; }
     mkdir -p -- "$(dirname -- "$CERT_ACME_HOME")" || { rm -rf -- "$work"; return 1; }
     mkdir -m 700 "$CERT_ACME_HOME" || { rm -rf -- "$work"; return 1; }
-    if ! bash "$script" --install --home "$CERT_ACME_HOME" --no-cron --no-profile; then
+    # The upstream installer copies ./acme.sh from its working directory.
+    if ! (cd -- "$work" && bash ./acme.sh --install --home "$CERT_ACME_HOME" --no-cron --no-profile); then
         rm -rf -- "$CERT_ACME_HOME" "$work"
         ui_fail 'acme.sh 安装失败，未保留部分目录。'
         return 1
@@ -178,7 +179,30 @@ certificate_acme_args() {
     esac
 }
 
+certificate_domain_units() {
+    local digest
+    certificate_validate_domain "$1" || return 1
+    digest=$(printf '%s' "$1" | sha256sum) || return 1
+    digest=${digest%% *}
+    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+    CERT_SERVICE="${CERT_SERVICE%.service}-$digest.service"
+    CERT_TIMER="${CERT_TIMER%.timer}-$digest.timer"
+}
+
+certificate_no_legacy_units() {
+    local unit
+    for unit in "$1" "$2"; do
+        [ ! -e "$CERT_SYSTEMD_DIR/$unit" ] && [ ! -L "$CERT_SYSTEMD_DIR/$unit" ] || {
+            ui_fail '检测到旧版全局续期任务，请先核对并迁移为逐域名续期，避免影响未选择续期的证书。'
+            return 1
+        }
+    done
+}
+
 certificate_write_systemd_units() {
+    local domain=$1 flock_bin
+    certificate_validate_domain "$domain" || return 1
+    flock_bin=$(command -v flock) || return 1
     local service_path="$CERT_SYSTEMD_DIR/$CERT_SERVICE" timer_path="$CERT_SYSTEMD_DIR/$CERT_TIMER" acme="$CERT_ACME_HOME/acme.sh"
     local tmp_service tmp_timer made_service=0 made_timer=0
     mkdir -p "$CERT_SYSTEMD_DIR" || return 1
@@ -193,7 +217,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$acme --cron --home $CERT_ACME_HOME --config-home $CERT_ACME_HOME
+TimeoutStartSec=1h
+SuccessExitStatus=2
+ExecStart=$flock_bin -w 300 $CERT_LOCK $acme --renew --ecc -d $domain --home $CERT_ACME_HOME --config-home $CERT_ACME_HOME
 UNIT
     cat > "$tmp_timer" <<UNIT || { rm -f -- "$tmp_service" "$tmp_timer"; return 1; }
 [Unit]
@@ -201,6 +227,7 @@ Description=Security Toolbox ACME certificate renewal timer
 
 [Timer]
 OnCalendar=*-*-* 03,15:00:00
+Unit=$CERT_SERVICE
 RandomizedDelaySec=30m
 Persistent=true
 
@@ -233,6 +260,8 @@ UNIT
 
 certificate_issue() (
     local domain auto ca_choice cert_dir lock
+    local CERT_SERVICE=$CERT_SERVICE CERT_TIMER=$CERT_TIMER
+    local legacy_service=$CERT_SERVICE legacy_timer=$CERT_TIMER
     [ "$(id -u)" -eq 0 ] || { ui_fail '请以 root 运行证书申请。'; return 1; }
     [ "${SEC_LOCAL_MODE:-0}" != 1 ] || { ui_fail '本地模式不进行证书申请或外部下载。'; return 1; }
     certificate_require_commands || return 1
@@ -242,6 +271,10 @@ certificate_issue() (
     certificate_validate_domain "$domain" || { ui_fail '域名格式无效；仅支持单个标准 DNS 名称。'; return 1; }
     cert_dir=$(certificate_domain_path "$domain")
     [ ! -e "$cert_dir" ] && [ ! -L "$cert_dir" ] || { ui_fail "证书目录已存在，为防止覆盖：$cert_dir"; return 1; }
+    # Old global --cron units also renew certificates whose users opted out.
+    # Leave existing renewal running, but require review before adding domains.
+    certificate_no_legacy_units "$legacy_service" "$legacy_timer" || return 1
+    certificate_domain_units "$domain" || return 1
     printf " [1] Let's Encrypt（推荐，公开免费 ACME）\n [2] LiteSSL（需要 EAB KID/HMAC）\n"
     read -rp '请选择 CA [1/2]: ' ca_choice || return 1
     case "$ca_choice" in
@@ -275,6 +308,7 @@ certificate_issue() (
     fi
     exec 8>>"$lock" || return 1
     flock -n 8 || { ui_fail '另一个证书操作正在进行。'; return 1; }
+    certificate_no_legacy_units "$legacy_service" "$legacy_timer" || return 1
     [ ! -L "$CERT_ROOT" ] && [ ! -e "$cert_dir" ] && [ ! -L "$cert_dir" ] || return 1
     certificate_install_acme || return 1
     certificate_acme_args || return 1
@@ -289,10 +323,10 @@ certificate_issue() (
         }
         unset CERT_EAB_KID CERT_EAB_HMAC CERT_ACME_REG_ARGS
     fi
-    "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" --issue --standalone -d "$domain" || { ui_fail '证书申请失败；未创建目标证书目录。'; return 1; }
+    "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" --issue --standalone --keylength ec-256 -d "$domain" || { ui_fail '证书申请失败；未创建目标证书目录。'; return 1; }
     mkdir -p -- "$CERT_ROOT" || return 1
     mkdir -m 700 "$cert_dir" || return 1
-    if ! "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" --install-cert -d "$domain" \
+    if ! "$CERT_ACME_HOME/acme.sh" "${CERT_ACME_ARGS[@]}" --install-cert --ecc -d "$domain" \
         --key-file "$cert_dir/privkey.pem" --fullchain-file "$cert_dir/fullchain.pem" \
         --cert-file "$cert_dir/cert.pem" --ca-file "$cert_dir/chain.pem" --reloadcmd /bin/true; then
         rm -rf -- "$cert_dir"
@@ -309,7 +343,7 @@ certificate_issue() (
         return 1
     fi
     if [ "$CERT_AUTO" -eq 1 ]; then
-        certificate_write_systemd_units || return 1
+        certificate_write_systemd_units "$domain" || return 1
         ui_ok "证书已申请并启用 $CERT_TIMER 自动续期。"
     else
         ui_ok '证书已申请；未启用自动续期。'

@@ -315,7 +315,7 @@ echo 'PASS: renamed Miscellaneous menu retains Docker, Swap, and certificate act
         mkdir -p "$TMP/warp-$name"
     }
     curl() {
-        local output= arg
+        local output='' arg
         while [ "$#" -gt 0 ]; do
             arg=$1
             if [ "$arg" = -o ]; then output=$2; shift 2; else shift; fi

@@ -15,6 +15,7 @@ DNS_NM_CONFIG_ROOT="${DNS_NM_CONFIG_ROOT:-/etc/NetworkManager}"
 DNS_RESOLVED_RUNTIME_DIR="${DNS_RESOLVED_RUNTIME_DIR:-/run/systemd/resolve}"
 DNS_GEO_TIMEOUT="${DNS_GEO_TIMEOUT:-5}"
 DNS_QUERY_TIMEOUT="${DNS_QUERY_TIMEOUT:-5}"
+DNS_LOCK_FILE="${DNS_LOCK_FILE:-/run/lock/sec-toolbox-dns.lock}"
 
 ui_info() { printf '[INFO] %s\n' "$*"; }
 ui_ok() { printf '[ OK ] %s\n' "$*"; }
@@ -308,8 +309,21 @@ dns_nm_save_backup() {
     DNS_NM_BACKUP_DIR="$backup_dir"
 }
 
-apply_dns_region_nm() {
-    local region="$1" old4 old4ignore old6 old6ignore
+dns_with_lock() (
+    command -v flock >/dev/null 2>&1 || { ui_fail '缺少 flock，无法安全配置 DNS。'; return 1; }
+    [ ! -L "$DNS_LOCK_FILE" ] && { [ ! -e "$DNS_LOCK_FILE" ] || [ -f "$DNS_LOCK_FILE" ]; } || {
+        ui_fail 'DNS 配置锁路径不安全，已停止。'; return 1
+    }
+    exec 8>"$DNS_LOCK_FILE" || return 1
+    flock -n 8 || { ui_warn '已有 DNS 配置正在运行，请稍后重试。'; return 1; }
+    "$@"
+)
+
+apply_dns_region_nm() { dns_with_lock dns_apply_region_nm "$@"; }
+
+# The caller holds DNS_LOCK_FILE across snapshot, mutation, validation and rollback.
+dns_apply_region_nm() (
+    local region="$1" old4 old4ignore old6 old6ignore dns_exit_status
     dns_candidates_for_region "$region" || return 1
     dns_ownership_check || return 1
     dns_nm_active_connection || { ui_fail '没有可安全修改的 active NetworkManager 连接。'; return 1; }
@@ -318,15 +332,23 @@ apply_dns_region_nm() {
     old6=$(dns_nm_read "$DNS_NM_UUID" ipv6.dns) || return 1
     old6ignore=$(dns_nm_read "$DNS_NM_UUID" ipv6.ignore-auto-dns) || return 1
     dns_nm_save_backup "$DNS_NM_UUID" "$old4" "$old4ignore" "$old6" "$old6ignore" || return 1
+    # Keep recovery inside this worker: the lock stays held through EXIT, and
+    # an interrupted mutation must restore the same profile snapshot.
+    trap 'dns_exit_status=$?; trap - EXIT; trap "" HUP INT TERM
+        dns_nm_restore "$DNS_NM_UUID" "$old4" "$old4ignore" "$old6" "$old6ignore" >/dev/null 2>&1 ||
+            ui_fail "NetworkManager DNS 回滚失败，请检查 $DNS_NM_BACKUP_DIR。"
+        dns_nm_reactivate >/dev/null 2>&1 || ui_fail "恢复后的连接未能重新激活，请检查 $DNS_NM_BACKUP_DIR。"
+        exit "$dns_exit_status"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     if ! dns_nm_modify "$DNS_NM_UUID" || ! dns_nm_reactivate || ! dns_runtime_has_candidates || ! dns_query_ok; then
         ui_warn 'NetworkManager DNS 验证失败，正在恢复原配置。'
-        dns_nm_restore "$DNS_NM_UUID" "$old4" "$old4ignore" "$old6" "$old6ignore" >/dev/null 2>&1 ||
-            ui_fail 'NetworkManager DNS 回滚失败，请检查连接配置。'
-        dns_nm_reactivate >/dev/null 2>&1 || ui_fail "恢复后的连接未能重新激活，请检查 $DNS_NM_BACKUP_DIR。"
         return 1
     fi
+    trap - EXIT HUP INT TERM
     ui_ok "DNS 已通过 NetworkManager 配置为 ${region} 候选并验证成功，原配置备份保存在 $DNS_NM_BACKUP_DIR。"
-}
+)
 
 dns_link_dns_conflict() {
     # A global route-only root domain (~.) should outrank ordinary per-link
@@ -399,12 +421,14 @@ dns_restore_backup() {
     dns_reload
 }
 
-apply_dns_region() {
-    local region="$1" state=absent backup_dir="" stamp
+apply_dns_region() { dns_with_lock dns_apply_region "$@"; }
+
+dns_apply_region() (
+    local region="$1" state=absent backup_dir="" stamp dns_exit_status
     dns_candidates_for_region "$region" || return 1
     dns_ownership_check || return 1
     if dns_nm_active_connection; then
-        apply_dns_region_nm "$region"
+        dns_apply_region_nm "$region"
         return $?
     fi
     if [ -L "$DNS_DROPIN" ] || [ -L "$DNS_RESOLVED_CONF_DIR" ]; then
@@ -433,13 +457,19 @@ apply_dns_region() {
     else
         : > "$backup_dir/owned-dropin.absent" || return 1
     fi
+    trap 'dns_exit_status=$?; trap - EXIT; trap "" HUP INT TERM
+        dns_restore_backup "$state" "$backup_dir" >/dev/null 2>&1 || ui_fail "DNS 回滚失败，请从 $backup_dir 恢复备份。"
+        exit "$dns_exit_status"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     if ! dns_atomic_write "$DNS_DROPIN" || ! dns_reload || ! dns_runtime_has_candidates || ! dns_query_ok; then
         ui_warn 'DNS 新配置验证失败，正在回滚。'
-        dns_restore_backup "$state" "$backup_dir" >/dev/null 2>&1 || ui_fail "DNS 回滚失败，请从 $backup_dir 恢复备份。"
         return 1
     fi
+    trap - EXIT HUP INT TERM
     ui_ok "DNS 已配置为 ${region} 候选并验证成功，变更前备份保存在 $backup_dir。"
-}
+)
 
 auto_configure_dns() {
     if ! detect_dns_region; then

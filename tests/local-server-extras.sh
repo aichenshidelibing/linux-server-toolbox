@@ -3,7 +3,15 @@
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d)
-trap 'rm -rf -- "$TMP"' EXIT
+listener=''
+cleanup() {
+    if [ -n "$listener" ]; then
+        kill "$listener" 2>/dev/null || true
+        wait "$listener" 2>/dev/null || true
+    fi
+    rm -rf -- "$TMP"
+}
+trap cleanup EXIT
 source "$ROOT/local-server.sh"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for host in localhost nas.home lab-server 192.168.1.1 127.0.0.1 ::1 fd00::1 example.com.; do
@@ -29,11 +37,17 @@ with socket.socket() as s:
     conn,addr=s.accept(); conn.close()
 PY
 listener=$!
-for _ in {1..100}; do [ -s "$TMP/port" ] && break; sleep 0.02; done
+listener_deadline=$((SECONDS+15))
+while [ ! -s "$TMP/port" ]; do
+    kill -0 "$listener" 2>/dev/null || { wait "$listener" || true; fail 'loopback fixture exited before listening'; }
+    [ "$SECONDS" -lt "$listener_deadline" ] || break
+    sleep 0.05
+done
 [ -s "$TMP/port" ] || fail 'loopback fixture did not start'
 port=$(cat "$TMP/port")
 ls_tcp_probe 127.0.0.1 "$port" >"$TMP/probe-result" || fail 'reachable TCP listener rejected'
 wait "$listener"
+listener=''
 grep -q 'TCP连接成功' "$TMP/probe-result" || fail 'missing TCP success output'
 if ls_tcp_probe 127.0.0.1 "$port" >"$TMP/probe-result" 2>&1; then fail 'closed TCP port reported success'; fi
 echo 'PASS: real TCP probe reaches a loopback listener and rejects a closed port'
@@ -68,6 +82,8 @@ printf '{"status":"pending"}\n' >"$LS_STATE_ROOT/ls-net-pending/state.json"
 if (ls_admin_lock) >/dev/null 2>&1; then fail 'admin mutation accepted during pending network change'; fi
 printf '{"status":"committed"}\n' >"$LS_STATE_ROOT/ls-net-pending/state.json"
 (ls_admin_lock) || fail 'closed network history blocked new settings'
+printf '{"status":"unknown"}\n' >"$LS_STATE_ROOT/ls-net-pending/state.json"
+if (ls_admin_lock) >/dev/null 2>&1; then fail 'unknown network transaction status allowed admin mutation'; fi
 printf '{broken\n' >"$LS_STATE_ROOT/ls-net-pending/state.json"
 if (ls_admin_lock) >/dev/null 2>&1; then fail 'unreadable pending state ignored'; fi
 echo 'PASS: private configuration backups, absent file metadata and shared admin/network guards'

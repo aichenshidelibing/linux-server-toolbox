@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # <SEC_SCRIPT_MARKER_v2.3>
-# SEC_TOOLBOX_VERSION=4.7.0
+# SEC_TOOLBOX_VERSION=4.7.1
 # install.sh - Linux 服务器工具箱主控台
 # 特性：资源仪表盘 | 版本自检 | 本地模式 | BBR 多版本 | 网络加速中心
 
@@ -28,7 +28,7 @@ export SEC_LOCAL_MODE
 # --- 配置 ---
 GITHUB_BASE="https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main"
 TAG_MARKER="<SEC_SCRIPT_MARKER_v2.3>"
-SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.7.0}"
+SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.7.1}"
 SEC_TOOLBOX_VERSION_URL="${SEC_TOOLBOX_VERSION_URL:-$GITHUB_BASE/install.sh}"
 SEC_UPDATE_CHECK="${SEC_UPDATE_CHECK:-1}"
 
@@ -561,8 +561,8 @@ check_update() {
 
 # --- 本地自检：语法与基础完整性 ---
 self_check() {
-    local scripts="install.sh system-hardening.sh ssh-policy.sh ping-control.sh network-acceleration.sh miscellaneous.sh dns-manager.sh local-server.sh lib/docker.sh lib/swap.sh lib/certificate.sh lib/platform.sh lib/apt.sh lib/bbr.sh lib/fail2ban.sh platforms/${SEC_PLATFORM:-unknown}.sh"
-    local failed=0 err
+    local scripts="install.sh system-hardening.sh ssh-policy.sh ping-control.sh network-acceleration.sh miscellaneous.sh dns-manager.sh local-server.sh lib/docker.sh lib/swap.sh lib/certificate.sh lib/platform.sh lib/apt.sh lib/apt-rewrite.awk lib/bbr.sh lib/fail2ban.sh platforms/${SEC_PLATFORM:-unknown}.sh"
+    local failed=0 err script
     err=$(mktemp) || return 1
 
     echo ""
@@ -575,7 +575,7 @@ self_check() {
         fi
 
         echo -ne "${CYAN}检查 $script ... ${RESET}"
-        if bash -n "$script" 2>"$err"; then
+        if validate_component "$script" "$script" 2>"$err"; then
             echo -e "${GREEN}通过${RESET}"
         else
             echo -e "${RED}失败${RESET}"
@@ -587,7 +587,7 @@ self_check() {
     ui_line
 
     if [ "$failed" -eq 0 ]; then
-        ui_ok "自检完成，未发现 Bash 语法错误。"
+        ui_ok "自检完成，未发现 Bash / AWK 语法错误。"
     else
         ui_fail "发现语法错误，请先修复后再运行加固功能。"
     fi

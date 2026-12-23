@@ -25,6 +25,13 @@ if certificate_is_public_ip 2001:db8::1; then fail 'documentation IPv6 accepted 
 echo 'PASS: domain validation and public-address checks'
 
 (
+    command() { [ "$*" != '-v openssl' ]; }
+    if certificate_require_commands 2> "$TMP/missing-openssl"; then fail 'missing OpenSSL accepted before ACME installation'; fi
+    grep -q openssl "$TMP/missing-openssl" || fail 'missing OpenSSL diagnostic omitted'
+)
+echo 'PASS: certificate dependency checks include OpenSSL'
+
+(
     ss() { return 1; }
     if certificate_port80_free 2>/dev/null; then fail 'failed listener query treated as free'; fi
     ss() { printf 'LISTEN 0 128 *:80 *:*\n'; }
@@ -71,14 +78,44 @@ echo 'PASS: preflight requires every DNS target to match a public/local address'
 echo 'PASS: reuses only a private existing ACME home'
 
 (
+    CERT_ACME_HOME="$TMP/acme-fresh"
+    mkdir -p "$TMP/unrelated-caller"
+    cat > "$TMP/acme-installer" <<'ACME'
+#!/usr/bin/env bash
+VER=3.1.7
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --home ]; then install_home=$2; shift 2; else shift; fi
+done
+# Match the real upstream installer's relative source-file requirement.
+cp acme.sh "$install_home/acme.sh" || exit 1
+chmod 700 "$install_home/acme.sh"
+ACME
+    curl() {
+        local output=
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = -o ]; then output=$2; shift 2; else shift; fi
+        done
+        cp "$TMP/acme-installer" "$output"
+    }
+    cd "$TMP/unrelated-caller"
+    certificate_install_acme || fail 'first ACME install failed from an unrelated working directory'
+    cmp "$TMP/acme-installer" "$CERT_ACME_HOME/acme.sh" || fail 'wrong ACME source installed'
+    [ "$(pwd)" = "$TMP/unrelated-caller" ] || fail 'ACME installer changed caller working directory'
+)
+echo 'PASS: fresh ACME installation runs from the downloaded source directory'
+
+(
     CERT_SYSTEMD_DIR="$TMP/systemd-success"
     CERT_ACME_HOME=/opt/sec-toolbox/acme
     CERT_TIMER=fixture.timer
     systemctl() { printf '%s\n' "$*" >> "$TMP/systemd-success.calls"; }
-    certificate_write_systemd_units || fail 'systemd timer installation failed'
+    certificate_write_systemd_units example.com || fail 'systemd timer installation failed'
     [ -f "$CERT_SYSTEMD_DIR/sec-toolbox-acme-renew.service" ] || fail 'service unit missing'
     [ -f "$CERT_SYSTEMD_DIR/fixture.timer" ] || fail 'timer unit missing'
-    grep -qF 'ExecStart=/opt/sec-toolbox/acme/acme.sh --cron' "$CERT_SYSTEMD_DIR/sec-toolbox-acme-renew.service" || fail 'renewal command missing'
+    grep -qF '/opt/sec-toolbox/acme/acme.sh --renew --ecc -d example.com' "$CERT_SYSTEMD_DIR/sec-toolbox-acme-renew.service" || fail 'domain-scoped renewal command missing'
+    grep -qx 'SuccessExitStatus=2' "$CERT_SYSTEMD_DIR/sec-toolbox-acme-renew.service" || fail 'not-yet-due renewal treated as a failure'
+    grep -qx 'Unit=sec-toolbox-acme-renew.service' "$CERT_SYSTEMD_DIR/fixture.timer" || fail 'timer does not target renewal service'
+    grep -qF -- "-w 300 $CERT_LOCK" "$CERT_SYSTEMD_DIR/sec-toolbox-acme-renew.service" || fail 'renewal does not share issuance lock'
     grep -qF 'OnCalendar=*-*-* 03,15:00:00' "$CERT_SYSTEMD_DIR/fixture.timer" || fail 'twice-daily schedule missing'
     [ "$(stat -c %a "$CERT_SYSTEMD_DIR/sec-toolbox-acme-renew.service")" = 644 ] || fail 'service unit mode is not 644'
 )
@@ -91,12 +128,27 @@ echo 'PASS: reuses only a private existing ACME home'
             *) return 0 ;;
         esac
     }
-    if certificate_write_systemd_units >/dev/null 2>&1; then fail 'failed timer activation accepted'; fi
+    if certificate_write_systemd_units example.com >/dev/null 2>&1; then fail 'failed timer activation accepted'; fi
     [ ! -e "$CERT_SYSTEMD_DIR/sec-toolbox-acme-renew.service" ] || fail 'service unit remained after rollback'
     [ ! -e "$CERT_SYSTEMD_DIR/fixture.timer" ] || fail 'timer unit remained after rollback'
     [ -z "$(find "$CERT_SYSTEMD_DIR" -maxdepth 1 -type f -name '.sec-toolbox-acme-*' -print -quit)" ] || fail 'temporary unit remained after rollback'
 )
 echo 'PASS: systemd unit install and rollback'
+
+(
+    CERT_SYSTEMD_DIR="$TMP/systemd-domains"
+    base_service=$CERT_SERVICE base_timer=$CERT_TIMER
+    systemctl() { return 0; }
+    for domain in example.com other.example.com; do
+        CERT_SERVICE=$base_service CERT_TIMER=$base_timer
+        certificate_domain_units "$domain" || fail 'could not derive domain-specific units'
+        certificate_write_systemd_units "$domain" || fail 'a second domain could not enable renewal'
+        grep -qF -- "--renew --ecc -d $domain " "$CERT_SYSTEMD_DIR/$CERT_SERVICE" || fail 'renewal command includes wrong domain'
+        if grep -q -- '--cron' "$CERT_SYSTEMD_DIR/$CERT_SERVICE"; then fail 'renewal scans certificates that opted out'; fi
+    done
+    [ "$(find "$CERT_SYSTEMD_DIR" -name '*.timer' | wc -l)" -eq 2 ] || fail 'domain timers collided'
+)
+echo 'PASS: separate domains have independent opt-in renewal timers'
 
 (
     id() { printf '0\n'; }
@@ -126,6 +178,15 @@ ACME
     [ "$(stat -c %a "$CERT_ROOT/example.com/privkey.pem")" = 600 ] || fail 'private key mode is not 600'
     [ "$(stat -c %a "$CERT_ROOT/example.com/fullchain.pem")" = 644 ] || fail 'full chain mode is not 644'
     [ "$(stat -c %a "$CERT_ROOT/example.com")" = 700 ] || fail 'certificate directory mode is not 700'
+    CERT_SYSTEMD_DIR="$TMP/issued/systemd"
+    (
+        certificate_domain_units example.com
+        systemctl() { return 0; }
+        certificate_write_systemd_units example.com
+    )
+    certificate_issue <<< $'other.example.com\n1\nn' >/dev/null
+    [ -s "$CERT_ROOT/other.example.com/fullchain.pem" ] || fail 'opt-out domain could not be issued alongside another domain timer'
+    [ "$(find "$CERT_SYSTEMD_DIR" -name '*.timer' | wc -l)" -eq 1 ] || fail 'opt-out domain created an automatic renewal timer'
 )
 echo 'PASS: mocked issuance creates private key and certificate files with safe permissions'
 
@@ -182,3 +243,37 @@ echo 'PASS: LiteSSL registers EAB once and omits secrets from issue/install call
     if certificate_issue <<< 'https://example.com'; then fail 'URL accepted where hostname is required'; fi
 )
 echo 'PASS: refuses existing certificate output and URL-as-domain input'
+
+(
+    id() { printf '0\n'; }
+    certificate_require_commands() { :; }
+    certificate_install_acme() { fail 'legacy global timer allowed a new certificate install'; }
+    CERT_ROOT="$TMP/legacy-certs"
+    CERT_SYSTEMD_DIR="$TMP/legacy-systemd"
+    mkdir -p "$CERT_SYSTEMD_DIR"
+    printf 'existing global renewal timer\n' > "$CERT_SYSTEMD_DIR/$CERT_TIMER"
+    if certificate_issue <<< 'example.com' >/dev/null 2>&1; then fail 'legacy all-domain timer accepted for a new issuance'; fi
+    grep -qx 'existing global renewal timer' "$CERT_SYSTEMD_DIR/$CERT_TIMER" || fail 'legacy renewal timer was changed'
+    [ ! -e "$CERT_ROOT/example.com" ] || fail 'legacy timer rejection created certificate files'
+)
+echo 'PASS: legacy global renewal is preserved and blocks ambiguous new opt-ins'
+
+(
+    id() { printf '0\n'; }
+    certificate_require_commands() { :; }
+    certificate_preflight() { :; }
+    certificate_install_acme() { : > "$TMP/legacy-race-install"; }
+    CERT_ROOT="$TMP/legacy-race-certs"
+    CERT_SYSTEMD_DIR="$TMP/legacy-race-systemd"
+    CERT_LOCK="$TMP/legacy-race-lock/certificate.lock"
+    legacy_race_timer=$CERT_TIMER
+    mkdir -p "$CERT_SYSTEMD_DIR"
+    flock() { printf 'concurrent legacy timer\n' > "$CERT_SYSTEMD_DIR/$legacy_race_timer"; }
+    if certificate_issue <<< $'example.com\n1\nn' > "$TMP/legacy-race-output" 2>&1; then
+        fail 'legacy timer created during locking was accepted'
+    fi
+    grep -q '旧版全局续期任务' "$TMP/legacy-race-output" || fail 'legacy timer was not rechecked after locking'
+    [ ! -e "$TMP/legacy-race-install" ] || fail 'ACME installation started after a concurrent legacy timer appeared'
+    grep -qx 'concurrent legacy timer' "$CERT_SYSTEMD_DIR/$legacy_race_timer" || fail 'concurrent legacy timer was changed'
+)
+echo 'PASS: legacy renewal is rechecked after acquiring the certificate lock'

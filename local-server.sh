@@ -463,7 +463,8 @@ ls_admin_lock() {
         ls_path_secure "$state" || return 1
         status=$(ls_python get "$state" status) || return 1
         case "$status" in
-            pending|rollback-failed) ls_error '请先在网络备份菜单确认或恢复未完成的网络变更。'; return 1;;
+            committed|rolled-back|not-applied) ;;
+            *) ls_error '请先在网络备份菜单确认或恢复未完成或状态未知的网络变更。'; return 1;;
         esac
     done
 }

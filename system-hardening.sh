@@ -269,6 +269,17 @@ audit_mode() {
     [ -f "$1" ] && [ "$(stat -c %a -- "$1")" = "$2" ]
 }
 
+set_authorized_keys_mode() {
+    local file=$1
+    # Match the optional audit: a fresh server does not need a keys file.
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then return 0; fi
+    [ -f "$file" ] && [ ! -L "$file" ] || {
+        ui_fail "authorized_keys 为符号链接或非普通文件，未修改: $file"
+        return 1
+    }
+    chmod 600 -- "$file"
+}
+
 audit_sysctl() {
     [ "$(sysctl -n "$1" 2>/dev/null)" = "$2" ]
 }
@@ -455,7 +466,7 @@ apply_fix() {
         "修正 /etc/passwd") chmod 644 /etc/passwd ;;
         "修正 /etc/shadow") chmod 600 /etc/shadow ;;
         "修正 sshd_config") chmod 600 "$SSHD_CONFIG" ;;
-        "修正 authorized_keys") [ -f /root/.ssh/authorized_keys ] && chmod 600 /root/.ssh/authorized_keys ;;
+        "修正 authorized_keys") set_authorized_keys_mode /root/.ssh/authorized_keys ;;
         "网络内核防欺骗") sysctl_persist_set net.ipv4.conf.all.accept_redirects 0 ;;
         "开启 SYN Cookie") sysctl_persist_set net.ipv4.tcp_syncookies 1 ;;
         "记录恶意数据包") sysctl_persist_set net.ipv4.conf.all.log_martians 1 ;;

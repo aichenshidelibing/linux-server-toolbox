@@ -28,10 +28,35 @@ cmp -s "$UFW_RULES" "$TMP_DIR/ufw.original" || fail 'UFW allow changed unrelated
 grep -Fq '未由本工具标记的 UFW Ping 规则' "$TMP_DIR/ufw.out" || fail 'UFW did not warn about the preserved unmarked rule'
 apply_ufw_ping block >/dev/null 2>&1 || fail 'UFW block operation failed'
 [[ $(awk -v rule="$UFW_PING_RULE" '$0 == rule { n++ } END { print n+0 }' "$UFW_RULES") -eq 2 ]] || fail 'UFW block did not add one managed rule beside the external rule'
+[[ $(grep '^-A ufw-before-input' "$UFW_RULES" | head -n 1) == "$UFW_PING_RULE" ]] || fail 'orphan UFW marker moved DROP below an unrelated rule'
 apply_ufw_ping allow >/dev/null 2>&1 || fail 'UFW cleanup operation failed'
 [[ $(awk -v rule="$UFW_PING_RULE" '$0 == rule { n++ } END { print n+0 }' "$UFW_RULES") -eq 1 ]] || fail 'UFW cleanup removed an external rule or retained its managed rule'
 grep -Fxq '# DISABLE_PING' "$UFW_RULES" || fail 'UFW cleanup removed an unrelated marker'
 pass 'UFW only removes its exact marker and rule pair'
+
+# Earlier versions could place the managed pair below an ACCEPT rule.
+# Reapplying must move it ahead of every input rule and deduplicate old pairs.
+cat > "$UFW_RULES" <<'EOF'
+*filter
+:ufw-before-input - [0:0]
+-A ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+# DISABLE_PING
+-A ufw-before-input -p icmp --icmp-type echo-request -j DROP
+-A ufw-before-input -p icmp --icmp-type echo-request -j ACCEPT
+# DISABLE_PING
+-A ufw-before-input -p icmp --icmp-type echo-request -j DROP
+COMMIT
+EOF
+apply_ufw_ping block >/dev/null 2>&1 || fail 'legacy UFW block migration failed'
+[[ $(grep -cFx -- "$UFW_PING_RULE" "$UFW_RULES") -eq 1 ]] || fail 'legacy managed UFW rules were duplicated'
+[[ $(grep '^-A ufw-before-input' "$UFW_RULES" | head -n 1) == "$UFW_PING_RULE" ]] || fail 'legacy UFW DROP was not moved before ACCEPT'
+cp "$UFW_RULES" "$TMP_DIR/ufw.migrated"
+apply_ufw_ping block >/dev/null 2>&1 || fail 'migrated UFW block reapply failed'
+cmp -s "$UFW_RULES" "$TMP_DIR/ufw.migrated" || fail 'migrated UFW block is not idempotent'
+apply_ufw_ping allow >/dev/null 2>&1 || fail 'migrated UFW allow failed'
+! grep -qFx -- "$UFW_PING_RULE" "$UFW_RULES" || fail 'migrated UFW cleanup retained a managed DROP'
+grep -Fxq -- '-A ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' "$UFW_RULES" || fail 'migration removed an unrelated ACCEPT'
+pass 'UFW migrates and deduplicates legacy managed rules before ACCEPT'
 
 # nftables cleanup deletes only this tool's tagged rules and preserves the
 # shared table, chain, unrelated rules, and untagged Ping rules.

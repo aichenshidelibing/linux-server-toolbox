@@ -1,5 +1,6 @@
 # Force LF for shell scripts to avoid Windows CRLF breaking shebangs.
 *.sh        text eol=lf
 *.sh.tmpl   text eol=lf
+*.awk       text eol=lf
 install.sh  text eol=lf
 README.md   text eol=lf

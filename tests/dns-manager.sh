@@ -8,8 +8,35 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 eq() { [ "$1" = "$2" ] || fail "$3: got [$1], expected [$2]"; }
 contains() { grep -Fq -- "$2" "$1" || fail "$3: missing [$2]"; }
 source "$ROOT/dns-manager.sh"
+DNS_LOCK_FILE="$TMP/dns.lock"
 ui_info() { :; }; ui_ok() { :; }; ui_warn() { :; }; ui_fail() { :; }
 id() { echo 0; }
+
+(
+    dns_apply_region() {
+        if (exec 8>&-; flock -n "$DNS_LOCK_FILE" -c true); then fail 'DNS mutation ran without the transaction lock'; fi
+        : >"$TMP/dns-mutated"
+    }
+    dns_apply_region_nm() { : >"$TMP/dns-mutated"; }
+    exec 9>"$DNS_LOCK_FILE"
+    flock -n 9 || fail 'could not hold DNS test lock'
+    if apply_dns_region global; then fail 'concurrent resolved DNS transaction accepted'; fi
+    if apply_dns_region_nm global; then fail 'concurrent NM DNS transaction accepted'; fi
+    [ ! -e "$TMP/dns-mutated" ] || fail 'locked DNS transaction reached mutation'
+    exec 9>&-
+    apply_dns_region global || fail 'released DNS lock was not reusable'
+    [ -e "$TMP/dns-mutated" ] || fail 'unlocked DNS transaction did not run'
+    dns_apply_region_nm() { return 1; }
+    if apply_dns_region_nm global; then fail 'DNS worker failure was hidden'; fi
+    apply_dns_region global || fail 'failed DNS worker retained the lock'
+    rm -f -- "$TMP/dns-mutated" "$DNS_LOCK_FILE"
+    printf 'administrator lock target\n' >"$TMP/dns-lock-target"
+    ln -s "$TMP/dns-lock-target" "$DNS_LOCK_FILE"
+    if apply_dns_region global; then fail 'DNS lock symlink accepted'; fi
+    eq "$(cat "$TMP/dns-lock-target")" 'administrator lock target' 'DNS lock symlink target changed'
+    rm -f -- "$DNS_LOCK_FILE"
+)
+echo 'PASS: real DNS transaction lock rejects concurrent entry points and unsafe lock paths'
 
 eq "$(dns_trim_code ' cn ')" CN 'country code trim'
 eq "$(dns_trim_code 'United States')" '' 'invalid country code rejected'
@@ -185,24 +212,91 @@ rm -f "$DNS_DROPIN"; ln -s "$TMP/missing-dropin-target" "$DNS_DROPIN"
 if apply_dns_region cn; then fail 'dangling DNS drop-in symlink accepted'; fi
 echo 'PASS: systemd-resolved write, verification, and rollback'
 
+# Signal only the current transaction worker; fixtures remain isolated from
+# the host resolver. Recovery must run before the transaction lock is released.
+dns_interrupt_at() {
+    [ "${DNS_INTERRUPT_STAGE:-}" = "$1" ] && [ ! -e "$TMP/dns-interrupted" ] || return 0
+    : >"$TMP/dns-interrupted"
+    kill -s "$DNS_INTERRUPT_SIGNAL" "$BASHPID"
+}
+dns_test_recovery_locked() {
+    if (exec 8>&-; flock -n "$DNS_LOCK_FILE" -c true); then
+        : >"$TMP/dns-recovery-unlocked"
+        return 1
+    fi
+}
+(
+    eval "$(declare -f dns_atomic_write | sed '1s/^dns_atomic_write /dns_atomic_write_original /')"
+    eval "$(declare -f dns_restore_backup | sed '1s/^dns_restore_backup /dns_restore_backup_original /')"
+    dns_atomic_write() { dns_atomic_write_original "$@" && dns_interrupt_at write; }
+    dns_reload() { dns_interrupt_at reload; }
+    dns_runtime_has_candidates() { dns_interrupt_at runtime; }
+    dns_query_ok() { dns_interrupt_at query; }
+    dns_restore_backup() { dns_test_recovery_locked && dns_restore_backup_original "$@"; }
+    for DNS_INTERRUPT_SIGNAL in HUP INT TERM; do
+        case "$DNS_INTERRUPT_SIGNAL" in HUP) expected=129;; INT) expected=130;; TERM) expected=143;; esac
+        for before in absent present; do
+            for DNS_INTERRUPT_STAGE in write reload runtime query; do
+                rm -f -- "$DNS_DROPIN" "$TMP/dns-interrupted" "$TMP/dns-recovery-unlocked"
+                if [ "$before" = present ]; then
+                    printf '# Managed by Security Toolbox dns-manager.sh\nDNS=10.0.0.53\n' >"$DNS_DROPIN"
+                    cp -- "$DNS_DROPIN" "$TMP/dns-before-interrupt"
+                fi
+                if apply_dns_region global; then fail "resolved $DNS_INTERRUPT_SIGNAL at $DNS_INTERRUPT_STAGE accepted"; else code=$?; fi
+                eq "$code" "$expected" 'resolved signal exit code'
+                [ ! -e "$TMP/dns-recovery-unlocked" ] || fail 'resolved recovery ran without DNS lock'
+                if [ "$before" = present ]; then
+                    cmp "$DNS_DROPIN" "$TMP/dns-before-interrupt" || fail 'resolved signal recovery changed original file'
+                else [ ! -e "$DNS_DROPIN" ] || fail 'resolved signal recovery retained a previously absent file'; fi
+            done
+        done
+    done
+    # A failed resolver restart still restores the on-disk configuration,
+    # then retries activation with the original file.
+    DNS_INTERRUPT_STAGE=''
+    dns_reload() {
+        printf 'reload\n' >>"$TMP/dns-reloads"
+        [ "$(wc -l <"$TMP/dns-reloads")" -gt 1 ]
+    }
+    for before in absent present; do
+        rm -f -- "$DNS_DROPIN"; : >"$TMP/dns-reloads"
+        if [ "$before" = present ]; then
+            printf '# Managed by Security Toolbox dns-manager.sh\nDNS=10.0.0.53\n' >"$DNS_DROPIN"
+            cp -- "$DNS_DROPIN" "$TMP/dns-before-interrupt"
+        fi
+        if apply_dns_region global; then fail 'resolved reload failure accepted'; fi
+        eq "$(wc -l <"$TMP/dns-reloads")" 2 'resolved recovery did not reactivate the original configuration'
+        if [ "$before" = present ]; then
+            cmp "$DNS_DROPIN" "$TMP/dns-before-interrupt" || fail 'reload failure changed original file'
+        else [ ! -e "$DNS_DROPIN" ] || fail 'reload failure retained a previously absent file'; fi
+    done
+)
+echo 'PASS: resolved HUP/INT/TERM at write/reload/validation restores original or absent configuration under lock'
+
 # NetworkManager update, backup, validation, and rollback.
 NM_UUID='fixture-uuid'; NM_DEVICE='eth0'
-NM_DNS4='10.0.0.1,10.0.0.2'; NM_I4='no'; NM_DNS6='2001:db8::1'; NM_I6='no'
-NM_MODIFY_COUNT=0
+NM_RUNTIME="$TMP/nm-runtime"; mkdir -p "$NM_RUNTIME"
+nm_runtime_reset() {
+    printf '%s\n' '10.0.0.1,10.0.0.2' >"$NM_RUNTIME/ipv4.dns"
+    printf '%s\n' no >"$NM_RUNTIME/ipv4.ignore-auto-dns"
+    printf '%s\n' '2001:db8::1' >"$NM_RUNTIME/ipv6.dns"
+    printf '%s\n' no >"$NM_RUNTIME/ipv6.ignore-auto-dns"
+}
+nm_runtime_reset
 nmcli() {
     if [ "$1" = -t ] && [ "$2" = -f ]; then printf '%s:802-3-ethernet:%s\n' "$NM_UUID" "$NM_DEVICE"; return 0; fi
     if [ "$1 $2" = "--escape no" ]; then shift 2; fi
     if [ "$1" = -g ]; then
-        case "$2" in ipv4.dns) printf '%s\n' "$NM_DNS4";; ipv4.ignore-auto-dns) printf '%s\n' "$NM_I4";; ipv6.dns) printf '%s\n' "$NM_DNS6";; ipv6.ignore-auto-dns) printf '%s\n' "$NM_I6";; *) return 1;; esac; return 0
+        case "$2" in ipv4.dns|ipv4.ignore-auto-dns|ipv6.dns|ipv6.ignore-auto-dns) cat "$NM_RUNTIME/$2";; *) return 1;; esac; return 0
     fi
     if [ "$1" = connection ] && [ "$2" = modify ]; then
         shift 2
         while [ "$#" -gt 0 ]; do
             if [ "$1" = uuid ]; then shift 2; continue; fi
-            case "$1" in ipv4.dns) NM_DNS4="$2";; ipv4.ignore-auto-dns) NM_I4="$2";; ipv6.dns) NM_DNS6="$2";; ipv6.ignore-auto-dns) NM_I6="$2";; *) return 1;; esac
+            case "$1" in ipv4.dns|ipv4.ignore-auto-dns|ipv6.dns|ipv6.ignore-auto-dns) printf '%s\n' "$2" >"$NM_RUNTIME/$1";; *) return 1;; esac
             shift 2
         done
-        NM_MODIFY_COUNT=$((NM_MODIFY_COUNT + 1)); return 0
+        return 0
     fi
     if [ "$1" = device ] && [ "$2" = reapply ]; then return 0; fi
     if [ "$1" = connection ] && [ "$2" = up ]; then return 0; fi
@@ -215,15 +309,42 @@ dns_query_ok() { [ "${NM_QUERY_OK:-1}" -eq 1 ]; }
 dns_nm_active_connection() { DNS_NM_UUID=$NM_UUID; DNS_NM_DEVICE=$NM_DEVICE; return 0; }
 DNS_BACKUP_ROOT="$TMP/nm-backups"; NM_QUERY_OK=1
 apply_dns_region_nm global || fail 'NetworkManager success rejected'
-eq "$NM_DNS4" '1.1.1.1,8.8.8.8' 'NM IPv4 update'
-eq "$NM_DNS6" '2606:4700:4700::1111,2001:4860:4860::8888' 'NM IPv6 update'
-eq "$NM_I4:$NM_I6" yes:yes 'NM auto DNS disabled'
+eq "$(cat "$NM_RUNTIME/ipv4.dns")" '1.1.1.1,8.8.8.8' 'NM IPv4 update'
+eq "$(cat "$NM_RUNTIME/ipv6.dns")" '2606:4700:4700::1111,2001:4860:4860::8888' 'NM IPv6 update'
+eq "$(cat "$NM_RUNTIME/ipv4.ignore-auto-dns"):$(cat "$NM_RUNTIME/ipv6.ignore-auto-dns")" yes:yes 'NM auto DNS disabled'
 nm_backup=$(find "$DNS_BACKUP_ROOT" -name connection-values -type f | head -n1); [ -n "$nm_backup" ] || fail 'NM backup missing'
 contains "$nm_backup" 'ipv4.dns=10.0.0.1,10.0.0.2' 'NM IPv4 backup'
-NM_DNS4='10.0.0.1,10.0.0.2'; NM_I4='no'; NM_DNS6='2001:db8::1'; NM_I6='no'; NM_QUERY_OK=0
+nm_runtime_reset; NM_QUERY_OK=0
 if apply_dns_region_nm cn; then fail 'NM validation failure accepted'; fi
-eq "$NM_DNS4:$NM_I4:$NM_DNS6:$NM_I6" '10.0.0.1,10.0.0.2:no:2001:db8::1:no' 'NM rollback values'
+eq "$(cat "$NM_RUNTIME/ipv4.dns"):$(cat "$NM_RUNTIME/ipv4.ignore-auto-dns"):$(cat "$NM_RUNTIME/ipv6.dns"):$(cat "$NM_RUNTIME/ipv6.ignore-auto-dns")" '10.0.0.1,10.0.0.2:no:2001:db8::1:no' 'NM rollback values'
 echo 'PASS: NetworkManager update, backup, validation, and rollback'
+
+(
+    eval "$(declare -f dns_nm_modify | sed '1s/^dns_nm_modify /dns_nm_modify_original /')"
+    eval "$(declare -f dns_nm_reactivate | sed '1s/^dns_nm_reactivate /dns_nm_reactivate_original /')"
+    eval "$(declare -f dns_nm_restore | sed '1s/^dns_nm_restore /dns_nm_restore_original /')"
+    dns_nm_modify() { dns_nm_modify_original "$@" && dns_interrupt_at modify; }
+    dns_nm_reactivate() { dns_nm_reactivate_original && dns_interrupt_at reactivate; }
+    dns_runtime_has_candidates() { dns_interrupt_at runtime; }
+    dns_query_ok() { dns_interrupt_at query; }
+    dns_nm_restore() { dns_test_recovery_locked && dns_nm_restore_original "$@"; }
+    for DNS_INTERRUPT_SIGNAL in HUP INT TERM; do
+        case "$DNS_INTERRUPT_SIGNAL" in HUP) expected=129;; INT) expected=130;; TERM) expected=143;; esac
+        for DNS_INTERRUPT_STAGE in modify reactivate runtime query; do
+            nm_runtime_reset
+            rm -f -- "$TMP/dns-interrupted" "$TMP/dns-recovery-unlocked"
+            if apply_dns_region_nm global; then fail "NM $DNS_INTERRUPT_SIGNAL at $DNS_INTERRUPT_STAGE accepted"; else code=$?; fi
+            eq "$code" "$expected" 'NM signal exit code'
+            [ ! -e "$TMP/dns-recovery-unlocked" ] || fail 'NM recovery ran without DNS lock'
+            eq "$(cat "$NM_RUNTIME/ipv4.dns"):$(cat "$NM_RUNTIME/ipv4.ignore-auto-dns"):$(cat "$NM_RUNTIME/ipv6.dns"):$(cat "$NM_RUNTIME/ipv6.ignore-auto-dns")" '10.0.0.1,10.0.0.2:no:2001:db8::1:no' 'NM signal rollback values'
+        done
+    done
+    nm_runtime_reset
+    dns_nm_modify() { printf 'partially-modified\n' >"$NM_RUNTIME/ipv4.dns"; return 1; }
+    if apply_dns_region_nm global; then fail 'partial NM update failure accepted'; fi
+    eq "$(cat "$NM_RUNTIME/ipv4.dns"):$(cat "$NM_RUNTIME/ipv4.ignore-auto-dns"):$(cat "$NM_RUNTIME/ipv6.dns"):$(cat "$NM_RUNTIME/ipv6.ignore-auto-dns")" '10.0.0.1,10.0.0.2:no:2001:db8::1:no' 'partial NM failure rollback values'
+)
+echo 'PASS: NM HUP/INT/TERM at modify/reactivate/validation restores the exact profile snapshot under lock'
 
 for file in "$ROOT/dns-manager.sh" "$ROOT/tests/dns-manager.sh"; do bash -n "$file"; done
 echo 'All DNS manager tests passed.'

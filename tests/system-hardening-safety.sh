@@ -88,6 +88,29 @@ echo 'PASS: mismatch and write failures roll back; unmarked files protected'
 )
 echo 'PASS: audit selection, effective SSH settings and journal idempotence/rollback'
 
+(
+    keys="$TMP/optional-authorized_keys"
+    set_authorized_keys_mode "$keys" || fail 'missing optional authorized_keys was treated as a failure'
+    [ ! -e "$keys" ] || fail 'optional permission fix created authorized_keys'
+    printf 'ssh-ed25519 fixture\n' > "$keys"
+    chmod 644 "$keys"
+    set_authorized_keys_mode "$keys" || fail 'authorized_keys permissions were not corrected'
+    assert_eq "$(stat -c %a "$keys")" 600
+    mv "$keys" "$keys.target"
+    chmod 644 "$keys.target"
+    ln -s "$keys.target" "$keys"
+    if set_authorized_keys_mode "$keys" >/dev/null; then fail 'authorized_keys symlink accepted'; fi
+    assert_eq "$(stat -c %a "$keys.target")" 644
+    rm -- "$keys"
+    mkdir -- "$keys"
+    if set_authorized_keys_mode "$keys" >/dev/null; then fail 'authorized_keys directory accepted'; fi
+    set_authorized_keys_mode() { printf 'routed\n' > "$TMP/authorized-keys-route"; }
+    TITLES[1]='修正 authorized_keys'
+    apply_fix 1 >/dev/null
+    assert_eq "$(cat "$TMP/authorized-keys-route")" routed
+)
+echo 'PASS: optional authorized_keys permission fix skips missing files and protects symlinks'
+
 ACTIVE_CLOCK=
 systemctl() { [ "$1" = is-active ] && [ "$2" = --quiet ] && [ "$3" = "$ACTIVE_CLOCK" ]; }
 if chrony_is_active; then fail 'inactive clock reported active'; fi
