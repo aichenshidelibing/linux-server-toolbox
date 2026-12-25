@@ -4,6 +4,7 @@
 LS_ETC_ROOT=${LS_ETC_ROOT:-/etc}
 LS_SYS_ROOT=${LS_SYS_ROOT:-/sys}
 LS_PROC_ROOT=${LS_PROC_ROOT:-/proc}
+LS_RUN_ROOT=${LS_RUN_ROOT:-/run}
 LS_STATE_ROOT=${LS_STATE_ROOT:-/var/lib/linux-server-toolbox/local-server}
 LS_CLOUD_RUNTIME_CONFIG=${LS_CLOUD_RUNTIME_CONFIG:-/run/cloud-init/network-config.json}
 LS_CLOUD_INSTANCE_CONFIG=${LS_CLOUD_INSTANCE_CONFIG:-/var/lib/cloud/instance/network-config.json}
@@ -762,7 +763,7 @@ ls_report() {
     (umask 077; mkdir -p -- "$LS_STATE_ROOT/reports") || return 1
     ls_path_secure "$LS_STATE_ROOT/reports" directory || return 1
     file=$(mktemp "$LS_STATE_ROOT/reports/network-XXXXXXXX.txt") || return 1
-    { date -Is; ls_health; ls_identity_time_status; ls_status;
+    { date -Is; ls_quick_check || true; ls_health; ls_identity_time_status; ls_status;
       printf '\n失败服务:\n'; ls_failed_services;
       printf '\n邻居状态:\n'; ls_exec ip neigh; printf '\n监听端口:\n'; ls_exec ss -lntu; } >"$file" 2>&1
     chmod 600 -- "$file"; ls_info "报告已保存（含内网地址）: $file"
@@ -831,6 +832,52 @@ ls_backups() {
     fi
     rm -f -- "$plan"
 }
+ls_network_rates() {
+    local dev="$LS_PROC_ROOT/net/dev" uptime="$LS_PROC_ROOT/uptime" first start finish
+    if [ ! -r "$dev" ] || [ ! -r "$uptime" ] || ! read -r start _ < "$uptime" || ! first=$(<"$dev"); then
+        ls_error '无法读取网卡计数器或系统运行时间。'; return 1
+    fi
+    ls_info '正在采样网卡流量，约需 1 秒…'
+    ls_exec sleep 1 || return 1
+    if ! read -r finish _ < "$uptime" || [[ ! "$start" =~ ^[0-9]+([.][0-9]+)?$ || ! "$finish" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        ls_error '系统运行时间不可用。'; return 1
+    fi
+    # Compare by interface name, never by row number. Bridges and veth may count the same traffic.
+    LC_ALL=C ls_exec awk -v start="$start" -v finish="$finish" '
+        function size(bytes, u) {
+            for (u=1; bytes>=1024 && u<7; u++) bytes/=1024
+            return sprintf(u==1 ? "%.0f %s" : "%.2f %s", bytes, unit[u])
+        }
+        BEGIN {
+            split("B KiB MiB GiB TiB PiB EiB", unit)
+            elapsed=finish-start
+            if (elapsed<=0) exit 1
+            printf "\n=== 网卡流量（采样 %.2f 秒，含回环和虚拟接口）===\n", elapsed
+            print "网卡                     下行          上行    累计接收    累计发送"
+        }
+        !sub(/:/, " ") || NF!=17 || $1 !~ /^[[:graph:]]+$/ || length($1)>15 { next }
+        {
+            for (i=2; i<=NF; i++) if ($i !~ /^[0-9]+$/) next
+            if (FILENAME=="-") { rx[$1]=$2; tx[$1]=$10; next }
+            down=up="--"; note=""
+            if (!($1 in rx)) note="  新增接口，待测"
+            else if ($2<rx[$1] || $10<tx[$1]) note="  计数回退，待测"
+            else {
+                down=size(($2-rx[$1])/elapsed) "/s"
+                up=size(($10-tx[$1])/elapsed) "/s"
+            }
+            printf "%-15s %13s %13s %11s %11s%s\n", $1, down, up, size($2), size($10), note
+            if ($4 || $5 || $12 || $13)
+                printf "  累计丢包（收/发）：%s/%s  累计错误（收/发）：%s/%s\n", $5, $13, $4, $12
+            delete rx[$1]; count++
+        }
+        END {
+            for (name in rx) print name "  采样期间接口消失"
+            if (!count) exit 1
+        }
+    ' - "$dev" <<< "$first" || { ls_error '无法计算网卡速率，请稍后重试。'; return 1; }
+}
+
 # Local server service and journal tools; commands use the shared timeout wrapper.
 ls_service_unit_valid() {
     local unit=${1:-}
@@ -963,7 +1010,7 @@ ls_service_actions() {
     done
 }
 ls_failed_services() {
-    ls_exec systemctl --failed --type=service --no-legend --no-pager || { ls_error '无法读取失败服务。'; return 1; }
+    ls_exec systemctl --failed --type=service --no-legend --no-pager --plain || { ls_error '无法读取失败服务。'; return 1; }
 }
 ls_services_menu() {
     local choice unit
@@ -998,6 +1045,91 @@ ls_logs_menu() {
             *) ls_error '无效选择。';;
         esac
     done
+}
+
+# Tally findings in the caller's scope so that the menu and --check share one verdict.
+ls_check_line() {
+    case "$1" in
+        关注) alerts=$((alerts+1));;
+        未查) missing=$((missing+1));;
+    esac
+    printf '[%s] %s\n' "$1" "$2"
+}
+ls_check_resources() {
+    local key value unit rest cores=0 load='' total='' avail='' detail permille
+    if [ -r "$LS_PROC_ROOT/stat" ]; then
+        while read -r key rest; do
+            [[ "$key" =~ ^cpu[0-9]+$ ]] && cores=$((cores+1))
+        done <"$LS_PROC_ROOT/stat"
+    fi
+    if [ -r "$LS_PROC_ROOT/loadavg" ]; then read -r _ load rest <"$LS_PROC_ROOT/loadavg" || load=''; fi
+    if ((cores==0)) || [[ ! "$load" =~ ^[0-9]{1,9}([.][0-9]{1,4})?$ ]]; then
+        ls_check_line 未查 '无法读取 5 分钟负载或在线 CPU 数。'
+    else
+        detail="5 分钟负载 $load / $cores 个逻辑 CPU"
+        if ((10#${load%%.*} >= cores)); then
+            ls_check_line 关注 "$detail → [15] 查看进程，同时留意磁盘 I/O 等待。"
+        else ls_check_line 正常 "$detail"; fi
+    fi
+    if [ -r "$LS_PROC_ROOT/meminfo" ]; then
+        while read -r key value unit rest; do
+            [[ "$value" =~ ^[0-9]{1,15}$ && "$unit" == kB ]] || continue
+            case "$key" in
+                MemTotal:) total=$((10#$value));;
+                MemAvailable:) avail=$((10#$value));;
+            esac
+        done <"$LS_PROC_ROOT/meminfo"
+    fi
+    if [[ -z "$total" || -z "$avail" ]] || ((total==0 || avail>total)); then
+        ls_check_line 未查 '无法确认可用内存。'
+    else
+        permille=$((avail*1000/total))
+        detail="可用内存 $((avail/1024)) / $((total/1024)) MiB（$((permille/10)).$((permille%10))%）"
+        if ((avail*10 <= total)); then ls_check_line 关注 "$detail → [15] 查看常驻内存排行。"
+        else ls_check_line 正常 "$detail"; fi
+    fi
+}
+ls_check_filesystems() {
+    local listing used inode target detail incomplete=0 seen=0
+    listing=$(ls_exec df -l -x squashfs -x iso9660 -x tmpfs -x devtmpfs --output=pcent,ipcent,target 2>/dev/null) || incomplete=1
+    while read -r used inode target; do
+        [ "$used" != 'Use%' ] || continue
+        if [[ ! "$used" =~ ^[0-9]{1,5}%$ || ! "$inode" =~ ^([0-9]{1,5}%|-)$ || "$target" != /* ]]; then
+            incomplete=1; continue
+        fi
+        seen=1
+        target=${target//[[:cntrl:]]/?}
+        detail="$target  空间 $used  inode ${inode/-/不提供}"
+        if [ "$inode" != - ] && ((10#${inode%\%} >= 90)); then
+            ls_check_line 关注 "$detail → [17] 按 i 查看 inode 排行。"
+        elif ((10#${used%\%} >= 90)); then
+            ls_check_line 关注 "$detail → [17] 查看目录占用。"
+        else ls_check_line 正常 "$detail"; fi
+    done <<< "$listing"
+    if ((incomplete || !seen)); then ls_check_line 未查 '本地文件系统数据不完整，请用 [8] 核对。'; fi
+}
+ls_quick_check() {
+    local -x LC_ALL=C
+    local LS_COMMAND_DEADLINE=$((SECONDS+10)) alerts=0 missing=0 services unit rest names='' count=0
+    printf '\n=== 本机一键巡检 ===\n'
+    ls_check_resources
+    ls_check_filesystems
+    if services=$(ls_failed_services 2>/dev/null); then
+        while read -r unit rest; do
+            [ -n "$unit" ] || continue
+            count=$((count+1))
+            if ((count<=3)); then names+=" ${unit//[[:cntrl:]]/?}"; fi
+        done <<< "$services"
+        if ((count)); then ls_check_line 关注 "$count 个失败服务：$names → [11] 查看详情。"
+        else ls_check_line 正常 '没有失败的 systemd 服务。'; fi
+    else ls_check_line 未查 '无法读取 systemd 服务状态。'; fi
+    if [ -f "$LS_RUN_ROOT/reboot-required" ]; then
+        ls_check_line 关注 '系统标记了需要重启，请安排维护时间。'
+    fi
+    printf '巡检完成：%d 项需关注，%d 项未查。\n' "$alerts" "$missing"
+    ((missing==0)) || return 2
+    ((alerts==0)) || return 1
+    return 0
 }
 
 # Read-only local hardware/resource inspection; all external commands use ls_exec.
@@ -1126,6 +1258,73 @@ ls_storage() {
     done <<<"$listing"
     [ "$found" = 1 ] && ls_disk_node_valid "$selected" || { ls_error '磁盘设备已变化，请重新检查。'; return 1; }
     ls_smart_status "$selected"
+}
+
+ls_process_top() {
+    ls_health_available /usr/bin/python3 || { ls_info '未安装 python3，跳过进程排行。'; return 0; }
+    ls_info '正在采样可见进程，约需 1 秒…'
+    if ! ls_exec /usr/bin/python3 -I -S - "$LS_PROC_ROOT" <<'PY'
+import os, sys, time
+from pathlib import Path
+
+root = Path(sys.argv[1])
+hz = os.sysconf('SC_CLK_TCK')
+page_mib = os.sysconf('SC_PAGE_SIZE') / 1048576
+
+def snapshot():
+    rows = {}
+    for entry in root.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            # comm may contain spaces, closing parentheses and even newlines.
+            raw = (entry / 'stat').read_bytes()
+            when = time.monotonic()
+            prefix, rest = raw.split(b' (', 1)
+            comm, tail = rest.rsplit(b') ', 1)
+            fields = tail.split()  # starts at field 3; read fields 14, 15, 22, 24
+            pid = int(prefix)
+            user, system, start, rss = (int(fields[i]) for i in (11, 12, 19, 21))
+            if str(pid) != entry.name or pid == os.getpid() or min(user, system, start, rss) < 0:
+                continue
+            name = ''.join(c if c.isprintable() else '?' for c in comm.decode('utf-8', 'replace'))
+            rows[pid, start] = (when, user + system, rss, name[:32] or '?')
+        except (OSError, ValueError, IndexError):
+            continue  # exited, inaccessible or incomplete
+    return rows
+
+def show(title, unit, rows, empty):
+    print(f'\n=== {title} ===')
+    if not rows:
+        print(empty)
+        return
+    print(f'{"PID":>8}  {unit:>10}  进程名')
+    for value, pid, name in sorted(rows, key=lambda r: (-r[0], r[1]))[:5]:
+        print(f'{pid:8d}  {value:10.1f}  {name}')
+
+try:
+    before = snapshot()
+    time.sleep(1)
+    after = snapshot()
+except OSError:
+    sys.exit('无法读取进程目录。')
+if not after:
+    sys.exit('没有可读取的进程统计。')
+
+cpu, memory = [], []
+for (pid, start), (when, ticks, rss, name) in after.items():
+    if rss:
+        memory.append((rss * page_mib, pid, name))
+    prev = before.get((pid, start))  # PID reuse must not produce a CPU spike.
+    if prev and when > prev[0] and ticks > prev[1]:
+        cpu.append((100 * (ticks - prev[1]) / hz / (when - prev[0]), pid, name))
+show('CPU 占用前 5（单个逻辑核满载为 100%，多线程可超过 100%）', 'CPU %', cpu, '采样期间未检测到可比较的 CPU 增量。')
+show('常驻内存前 5（共享页可能重复计入）', 'RSS MiB', memory, '未检测到常驻内存。')
+PY
+    then
+        ls_error '进程采样失败，请检查 /proc 挂载及读取权限。'
+        return 1
+    fi
 }
 
 # Host identity and clock helpers; all system changes pass through ls_exec.
@@ -1485,6 +1684,108 @@ ls_identity_time_menu() {
     done
 }
 
+# Return the printable report followed by one drill-down path per row. NUL
+# framing keeps names containing tabs, newlines or shell syntax intact.
+ls_space_rows() {
+    local rc=0
+    ls_exec /usr/bin/python3 -I -S -X utf8 - "$1" "$2" <<'PY' || rc=$?
+import heapq, os, stat, subprocess, sys
+
+inodes = sys.argv[2] == 'inodes'
+
+def size(value):
+    if inodes: return '%d inode' % value
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'):
+        if value < 1024 or unit == 'EiB':
+            return ('%d B' % value) if unit == 'B' else ('%.1f %s' % (value, unit))
+        value /= 1024
+
+def records(stream):
+    # Keep only the current block and the largest ten entries in memory.
+    tail = b''
+    for chunk in iter(lambda: stream.read(65536), b''):
+        parts = (tail + chunk).split(b'\0')
+        tail = parts.pop()
+        for part in parts:
+            count, name = part.split(b'\t', 1)
+            if name == b'.':
+                totals.append(int(count))
+            elif name.startswith(b'./'):
+                yield int(count), os.fsdecode(name[2:])
+
+try:
+    # Enter each component without following links, including on re-selection.
+    os.chdir('/')
+    for part in sys.argv[1].split('/'):
+        if not part: continue
+        fd = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        os.fchdir(fd)
+        os.close(fd)
+    root = os.getcwd()
+    totals = []
+    metric = '--inodes' if inodes else '-B1'
+    with subprocess.Popen(['/usr/bin/du', '-x', '-P', '-a', metric, '-d1', '-0', '--', '.'],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as du:
+        rows = heapq.nlargest(10, records(du.stdout))
+    if not totals: raise OSError
+except (OSError, ValueError):
+    sys.exit(1)
+
+report = ['目录 %r  |  同文件系统占用 %s' % (root, size(totals[0]))]
+paths = []
+incomplete = du.returncode != 0
+for rank, (count, name) in enumerate(rows, 1):
+    try:
+        mode = os.lstat(name).st_mode
+        kind = '目录' if stat.S_ISDIR(mode) else '链接' if stat.S_ISLNK(mode) else '文件'
+    except OSError:
+        incomplete = True
+        kind = '未知'
+    report.append(' [%2d] %10s  %s  %r' % (rank, size(count), kind, name))
+    paths.append(os.path.join(root, name) if kind == '目录' else '')
+if not rows: report.append('  没有可列出的条目。')
+if incomplete: report.append('[!] 统计不完整，部分路径无法读取或已发生变化。')
+sys.stdout.buffer.write(os.fsencode('\0'.join(['\n'.join(report)] + paths) + '\0'))
+PY
+    case "$rc" in
+        0) return 0;;
+        124|137) ls_error '目录统计超时，请缩小到更具体的子目录。';;
+        *) ls_error '无法统计目录。请检查路径和权限，路径中不能包含符号链接。';;
+    esac
+    return 1
+}
+
+ls_space_menu() {
+    local path choice metric=bytes
+    local -a rows
+    if [ ! -x /usr/bin/python3 ] || [ ! -x /usr/bin/du ]; then
+        ls_info '目录排行需要 python3 和 GNU du，已跳过。'
+        return 0
+    fi
+    printf '\n=== 目录空间排行 · 前 10 项（含隐藏项，不跟随符号链接）===\n'
+    IFS= read -rp '目录绝对路径（如 /var，留空返回）: ' path || return 0
+    [ -n "$path" ] || return 0
+    [[ "$path" = /* ]] || { ls_error '请输入绝对路径。'; return 1; }
+    while true; do
+        mapfile -d '' -t rows < <(ls_space_rows "$path" "$metric")
+        (( ${#rows[@]} > 0 )) || return 1
+        printf '\n%s\n' "${rows[0]}"
+        (( ${#rows[@]} > 1 )) || return 0
+        read -rp '输入目录编号继续查看，i 切换空间 / inode 排行（留空返回）: ' choice || return 0
+        case "$choice" in
+            ''|q|Q) return 0;;
+            i|I)
+                if [ "$metric" = bytes ]; then metric=inodes; else metric=bytes; fi
+                continue;;
+        esac
+        if [[ ! "$choice" =~ ^([1-9]|10)$ ]] || [ -z "${rows[choice]:-}" ]; then
+            ls_error '请选择列表中的目录编号。'
+            return 1
+        fi
+        path=${rows[choice]}
+    done
+}
+
 ls_port_validate() {
     /usr/bin/python3 - "$@" <<'PY'
 import sys, ipaddress, re
@@ -1549,6 +1850,10 @@ local_server_main() {
     local choice
     while true; do
         printf '\n=== 本地服务器管理 ===\n'
+        echo ' ── 快速排查（只读） ──'
+        echo ' [14] 一键巡检              [15] CPU / 内存进程排行'
+        echo ' [16] 网卡上下行速率        [17] 目录空间排行'
+        echo ' ── 网络与备份 ──'
         echo ' [1] 网络/IP/DNS状态'
         echo ' [2] 配置静态IPv4、网关和DNS'
         echo ' [3] 恢复DHCP自动获取IPv4'
@@ -1556,6 +1861,7 @@ local_server_main() {
         echo ' [5] 网关、域名解析、邻居与监听端口诊断'
         echo ' [6] 保存私有系统与网络诊断报告'
         echo ' [7] 查看备份 / 恢复 / 确认待保留配置'
+        echo ' ── 系统与服务 ──'
         echo ' [8] 系统资源、温度与磁盘容量'
         echo ' [9] 磁盘、挂载与SMART健康检查'
         echo ' [10] 主机名、时区与自动校时'
@@ -1569,18 +1875,26 @@ local_server_main() {
             5) ls_diagnose;;6) [ "$(id -u)" = 0 ] && ls_report || ls_error '保存报告需要root。';;
             7) ls_backups;;8) ls_health;;9) ls_storage;;10) ls_identity_time_menu;;
             11) ls_services_menu;;12) ls_logs_menu;;13) ls_port_menu;;
+            14) ls_quick_check || true;;15) ls_process_top || true;;
+            16) ls_network_rates || true;;17) ls_space_menu || true;;
             q|Q) return 0;;*) ls_error '无效选择。';;
         esac
+        if [[ -t 0 && -t 1 && "$choice" =~ ^1[456]$ ]]; then
+            read -rp '按回车返回本地服务器菜单…' _ || return 0
+        fi
     done
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
+        --check)
+            [ "$#" -eq 1 ] || { ls_error '用法: bash local-server.sh --check'; exit 2; }
+            ls_quick_check ;;
         --internal-rollback|--keep)
             [ "$(id -u)" = 0 ] || exit 1
             # The private worker must recover the same state root after SSH loss.
             LS_STATE_ROOT=$(dirname -- "${2:-/invalid}")
             if [ "$1" = --keep ]; then ls_keep_transaction "${2:-}"; else ls_rollback_transaction "${2:-}"; fi ;;
         '') local_server_main;;
-        *) ls_error '用法: bash local-server.sh'; exit 1;;
+        *) ls_error '用法: bash local-server.sh [--check]'; exit 2;;
     esac
 fi

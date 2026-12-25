@@ -15,7 +15,7 @@
 | `network-acceleration.sh` | 网络加速 | 安装 WARP、配置 GitHub 加速源 | 中，逐项确认 |
 | `miscellaneous.sh` | 杂项（Docker / Swap / 证书） | Docker 安装源兜底、可信镜像配置、Swap 管理、ACME 证书申请与续期 | 高，逐项确认 |
 | `dns-manager.sh` | 智能 DNS | 多个国家代码服务投票判定地区，安全配置适用 DNS | 中，逐项确认 |
-| `local-server.sh` | 本地服务器 | IP / DNS、硬件与磁盘检查、主机名和时间设置、服务与日志、端口诊断与网络计时回滚 | 高，交互确认 |
+| `local-server.sh` | 本地服务器 | 一键巡检、进程和目录排行、网卡速率、IP / DNS 与计时回滚、硬件、时间、服务和日志 | 查看只读，变更需确认 |
 
 ## 快速开始
 
@@ -64,7 +64,12 @@ chmod +x install.sh
 - `[7]` 本地自检：检查脚本 Bash 语法及 APT 改写组件的 AWK 语法。
 - `[8]` 智能清理：清理本工具箱子脚本。
 - `[9]` 下载中心：下载或更新子脚本。
-- `[10]` 本地服务器：网络、系统资源、磁盘健康、主机与时间、服务和日志管理。
+- `[10]` 本地服务器：一键巡检、进程和目录排行、网卡速率、网络、硬件、时间、服务与日志管理。
+
+### 4.8.0 更新
+
+本地服务器新增四项只读工具 `[14]–[17]`。已有主控台可从 `[9] → [7]` 更新单文件，再进入 `[10]`。
+也可以用普通用户直接运行 `bash local-server.sh --check` 完成一次巡检，查看告警和对应的排查入口。
 
 ### 4.7.3 更新
 
@@ -124,6 +129,10 @@ bash tests/local-server-extras.sh
 bash tests/local-server-host-time.sh
 bash tests/local-server-services.sh
 bash tests/local-server-health.sh
+bash tests/local-server-check.sh
+bash tests/local-server-processes.sh
+bash tests/local-server-rates.sh
+bash tests/local-server-space.sh
 bash tests/installer-local-server.sh
 bash tests/installer-dashboard.sh
 bash tests/regression.sh
@@ -275,7 +284,7 @@ Netplan / ifupdown 的历史恢复会重新经过预览与计时事务。Network
 需查看备份后重新配置。回滚执行失败时保留日志并提示通过本地控制台恢复。
 
 诊断查看地址、IPv4/IPv6 路由、解析器、邻居与监听端口，可按需测试网关 ICMP 和自选内网域名解析；
-网关不响应 ICMP 不直接判为网络中断。菜单 `[6]` 将系统资源、主机与时间、网络和失败服务状态保存到上述目录下的 `reports/`，
+网关不响应 ICMP 不直接判为网络中断。菜单 `[6]` 将巡检结果、系统资源、主机与时间、网络和失败服务状态保存到上述目录下的 `reports/`，
 权限为 root 私有 `0600`，报告包含内网地址和设备信息。
 
 本模块还有以下入口，保持同一个独立脚本：
@@ -288,6 +297,18 @@ Netplan / ifupdown 的历史恢复会重新经过预览与计时事务。Network
 | `[11]` | 服务管理 | 从已安装普通服务中编号选择，查看状态/最近日志，确认后重启或配置开机自启；连接、网络、共享存储等关键服务只读 |
 | `[12]` | 系统日志 | 查看本次启动警告、上次启动日志与日志磁盘占用 |
 | `[13]` | TCP 连通性 | 指定一个主机和端口，区分解析/连接失败与连接成功，支持内网域名、IPv4 和 IPv6 |
+| `[14]` | 一键巡检 | 查看负载、可用内存、本地文件系统空间与 inode、失败服务和系统重启标记 |
+| `[15]` | 进程排行 | 采样约 1 秒，分别列出 CPU 和常驻内存前 5 名。只显示 PID、进程名和用量；单核满载为 100% |
+| `[16]` | 网卡速率 | 采样约 1 秒，逐网卡显示上下行速率、累计流量及非零的丢包和错误计数。包含回环及虚拟接口，不合计 |
+| `[17]` | 目录空间排行 | 输入绝对路径（例如 `/var`），按实际磁盘占用列出前 10 项，含隐藏项。按 `i` 切换到 inode 数量排行，输入目录编号逐层查看，留空返回 |
+
+`bash local-server.sh --check` 无需交互，适合定时任务。退出码 `0` 表示本次检查无告警，`1` 表示有需关注的项目，
+`2` 表示检查不完整（例如容器没有 systemd），此时仍显示已发现的问题。5 分钟负载达到逻辑 CPU 数、可用内存不超过 10%、
+本地磁盘空间或 inode 使用率达到 90%、有失败服务或存在 `/run/reboot-required` 时提示关注。负载包含 I/O 等待，
+容器内的 `/proc` 读数也可能反映宿主机。文件系统不提供 inode 比例时单独标明。
+
+进程和目录排行需要 `/usr/bin/python3`，目录排行还需 GNU `du`。目录统计限同一文件系统，不跟随符号链接；
+权限不足时会提示数据不完整，大目录超过 45 秒请改选子目录。四项工具都不会自动安装软件或修改配置。
 
 主机名修改前备份 `hostname` / `hosts`，原文件权限和无关别名保留，失败时尝试恢复文件及运行主机名；
 新名称不会自动发布到局域网 DNS 或更新证书。备份位于 `config-backups/`；菜单 `[7]` 仍用于网络事务，
@@ -318,7 +339,7 @@ ping-control.sh          Ping 管理
 network-acceleration.sh  WARP 与 GitHub 加速源
 miscellaneous.sh         杂项：Docker、Swap 与证书管理
 dns-manager.sh           多源地区判定与 DNS 配置
-local-server.sh          独立单文件：网络、硬件、磁盘、主机时间、服务与日志
+local-server.sh          独立单文件：巡检、资源排行、网络、硬件、主机时间、服务与日志
 lib/certificate.sh       ACME 证书申请与续期管理
 ```
 

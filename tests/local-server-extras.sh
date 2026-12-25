@@ -90,6 +90,7 @@ echo 'PASS: private configuration backups, absent file metadata and shared admin
 
 # Keep the expanded diagnostic report private and verify every section is included.
 (
+    ls_quick_check() { echo check-fixture; return 2; }
     ls_health() { echo resource-fixture; }
     ls_identity_time_status() { echo identity-time-fixture; }
     ls_status() { echo network-fixture; }
@@ -102,7 +103,7 @@ import pathlib, stat, sys
 folder=pathlib.Path(sys.argv[1]); reports=list(folder.glob('network-*.txt'))
 assert len(reports)==1
 report=reports[0]; content=report.read_text()
-for section in ('resource-fixture','identity-time-fixture','network-fixture',
+for section in ('check-fixture','resource-fixture','identity-time-fixture','network-fixture',
                 'failed-service-fixture','diagnostic-command: ip neigh',
                 'diagnostic-command: ss -lntu'):
     assert section in content, section
@@ -119,8 +120,12 @@ echo 'PASS: private report includes resource, identity/time, network and service
     ls_services_menu() { echo services >>"$TMP/menu-actions"; }
     ls_logs_menu() { echo logs >>"$TMP/menu-actions"; }
     ls_port_menu() { echo port >>"$TMP/menu-actions"; }
-    local_server_main <<< $'8\n9\n10\n11\n12\n13\nq' >/dev/null
+    ls_quick_check() { echo check >>"$TMP/menu-actions"; return 1; }
+    ls_process_top() { echo top >>"$TMP/menu-actions"; }
+    ls_network_rates() { echo rates >>"$TMP/menu-actions"; }
+    ls_space_menu() { echo space >>"$TMP/menu-actions"; }
+    local_server_main <<< $'8\n9\n10\n11\n12\n13\n14\n15\n16\n17\nq' >/dev/null
 )
-[ "$(cat "$TMP/menu-actions")" = $'health\nstorage\nidentity\nservices\nlogs\nport' ] || fail 'expanded main menu routes incorrectly'
+[ "$(cat "$TMP/menu-actions")" = $'health\nstorage\nidentity\nservices\nlogs\nport\ncheck\ntop\nrates\nspace' ] || fail 'expanded main menu routes incorrectly'
 echo 'PASS: expanded local server menu routes all new tools'
 echo 'All local server common administration tests passed.'

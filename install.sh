@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # <SEC_SCRIPT_MARKER_v2.3>
-# SEC_TOOLBOX_VERSION=4.7.3
+# SEC_TOOLBOX_VERSION=4.8.0
 # install.sh - Linux 服务器工具箱主控台
 # 特性：资源仪表盘 | 版本自检 | 本地模式 | BBR 多版本 | 网络加速中心
 
@@ -28,7 +28,7 @@ export SEC_LOCAL_MODE
 # --- 配置 ---
 GITHUB_BASE="https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main"
 TAG_MARKER="<SEC_SCRIPT_MARKER_v2.3>"
-SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.7.3}"
+SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.8.0}"
 SEC_TOOLBOX_VERSION_URL="${SEC_TOOLBOX_VERSION_URL:-$GITHUB_BASE/install.sh}"
 SEC_UPDATE_CHECK="${SEC_UPDATE_CHECK:-1}"
 
@@ -608,7 +608,7 @@ menu_download() {
         echo " [4] 拉取 network-acceleration.sh (WARP + GitHub加速源自动配置 - 按需)"
         echo " [5] 下载 miscellaneous.sh (杂项：Docker / Swap / 证书 - 按需)"
         echo " [6] 下载 dns-manager.sh (多源判定并配置 DNS - 按需)"
-        echo " [7] 下载 local-server.sh (本地服务器：网络 / 硬件 / 服务 / 日志 - 按需)"
+        echo " [7] 下载 local-server.sh (本地服务器：巡检 / 网络 / 硬件 / 服务 / 日志)"
         echo " [8] 更新 install.sh (主控台)"
         echo " [a] 一键更新所有脚本 (All)"
         echo " [q] 返回主菜单"
@@ -690,7 +690,7 @@ main_menu() {
         echo " [8] 智能清理 (清理所有工具脚本)"
         echo " [9] 下载中心 (单独下载或批量更新)"
         printf " [10] %-30s [状态: %s]\n" "本地服务器 (local-server.sh)" "$(st local-server.sh)"
-        echo -e "     ${GREY}└─ IP / DNS、磁盘健康、主机时间、服务与日志${RESET}"
+        echo -e "     ${GREY}└─ 一键巡检、进程和目录排行、网卡速率、IP / DNS、服务与日志${RESET}"
         echo " [q] 退出主控台"
         ui_line
         echo -ne "${CYAN}请选择操作编号: ${RESET}"
