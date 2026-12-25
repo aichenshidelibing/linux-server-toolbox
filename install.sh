@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # <SEC_SCRIPT_MARKER_v2.3>
-# SEC_TOOLBOX_VERSION=4.7.2
+# SEC_TOOLBOX_VERSION=4.7.3
 # install.sh - Linux 服务器工具箱主控台
 # 特性：资源仪表盘 | 版本自检 | 本地模式 | BBR 多版本 | 网络加速中心
 
@@ -28,7 +28,7 @@ export SEC_LOCAL_MODE
 # --- 配置 ---
 GITHUB_BASE="https://raw.githubusercontent.com/aichenshidelibing/linux-server-toolbox/main"
 TAG_MARKER="<SEC_SCRIPT_MARKER_v2.3>"
-SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.7.2}"
+SEC_TOOLBOX_VERSION="${SEC_TOOLBOX_VERSION:-4.7.3}"
 SEC_TOOLBOX_VERSION_URL="${SEC_TOOLBOX_VERSION_URL:-$GITHUB_BASE/install.sh}"
 SEC_UPDATE_CHECK="${SEC_UPDATE_CHECK:-1}"
 

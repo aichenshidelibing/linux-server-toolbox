@@ -150,16 +150,22 @@ available_bbr_variants() {
 bbr_available() { [ -n "$(available_bbr_variants)" ]; }
 
 show_bbr_status() {
+    local variants
     ui_info "内核: $(uname -r)；当前算法: $(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)"
-    ui_info "已注册的 BBR 算法: $(available_bbr_variants | tr '\n' ' ')"
+    if variants=$(available_bbr_variants); then
+        variants=${variants//$'\n'/ }
+        ui_info "已注册的 BBR 算法: ${variants:-暂无}"
+    else ui_warn '无法读取内核已注册的 TCP 算法。'; fi
     ui_warn "算法名 bbr 不能可靠区分 v1/v2/v3；内核版本号也不能单独证明算法代际。"
 }
 
 load_installed_bbr_modules() {
     local module log
     BBR_MODULE_ERROR=""
+    BBR_FQ_MODULE_ERROR=""
     if ! bbr_find_tool modprobe >/dev/null; then
-        bbr_available || BBR_MODULE_ERROR='找不到 modprobe；需要 kmod 工具包，并检查 /usr/sbin 或 /sbin。'
+        BBR_FQ_MODULE_ERROR='找不到 modprobe；需要 kmod 工具包，并检查 /usr/sbin 或 /sbin。'
+        bbr_available || BBR_MODULE_ERROR="$BBR_FQ_MODULE_ERROR"
         return 0
     fi
     log=$(mktemp) || return 1
@@ -167,8 +173,12 @@ load_installed_bbr_modules() {
         printf '[modprobe %s]\n' "$module" >> "$log"
         LC_ALL=C bbr_run_tool modprobe "$module" >> "$log" 2>&1 || true
     done
-    LC_ALL=C bbr_run_tool modprobe sch_fq >> "$log" 2>&1 || true
     BBR_MODULE_ERROR=$(tail -n 16 "$log")
+    # A built-in fq can work even when modprobe fails. Only report this
+    # separately if setting the default queue actually fails.
+    if ! LC_ALL=C bbr_run_tool modprobe sch_fq > "$log" 2>&1; then
+        BBR_FQ_MODULE_ERROR=$(tail -n 16 "$log")
+    fi
     rm -f "$log"
 }
 
@@ -315,6 +325,84 @@ bbr_settings_healthy() {
     done
 }
 
+# Read both ends of a fresh connection without forcing TCP_CONGESTION.
+# A route or application may override the default on other connections.
+bbr_probe_loopback() {
+    bbr_run_tool python3 -I -S - <<'PY'
+import socket
+
+def algorithm(sock):
+    raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 16)
+    return raw.split(b"\0", 1)[0].decode("ascii")
+
+with socket.socket() as listener, socket.socket() as client:
+    listener.settimeout(1)
+    client.settimeout(1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    client.connect(listener.getsockname())
+    server, peer = listener.accept()
+    with server:
+        if peer != client.getsockname():
+            raise SystemExit(1)
+        print(algorithm(client), algorithm(server))
+PY
+}
+
+bbr_report_loopback() {
+    local expected="$1" result client server
+    if ! bbr_find_tool python3 >/dev/null; then
+        ui_warn '回环未验证，缺少可选工具 python3。'
+        return 0
+    fi
+    if ! result=$(bbr_probe_loopback 2>/dev/null) || [[ ! "$result" =~ ^([a-zA-Z0-9_-]+)\ ([a-zA-Z0-9_-]+)$ ]]; then
+        ui_warn '回环未验证，无法建立本机连接或读取 TCP 算法。请检查 lo 接口和本机回环访问权限。'
+        return 0
+    fi
+    client="${BASH_REMATCH[1]}" server="${BASH_REMATCH[2]}"
+    ui_info "本机新建 TCP 连接（127.0.0.1）发起端 $client，接收端 $server。"
+    if [ -z "$expected" ]; then
+        ui_warn '无法读取默认算法，未能比对回环结果。'
+    elif [ "$client" != "$expected" ] || [ "$server" != "$expected" ]; then
+        ui_warn "回环实测与默认算法不一致（预期 $expected），请检查本机路由是否指定了其他拥塞控制算法。"
+    elif [[ "$expected" =~ ^bbr[23]?$ ]]; then
+        ui_ok "回环实测通过，连接两端均使用 $expected。"
+    else
+        ui_warn "本机新连接使用 $expected，尚未使用 BBR。"
+    fi
+}
+
+# Keep the report bounded even when a router has many route tables.
+bbr_report_routes() {
+    local expected="$1" family overrides
+    [ -n "$expected" ] || return 0
+    if ! bbr_find_tool ip >/dev/null; then
+        ui_warn '缺少 ip（iproute2），未检查路由是否指定其他 TCP 算法。'
+        return 0
+    fi
+    for family in 4 6; do
+        if ! overrides=$(
+            set -o pipefail
+            bbr_run_tool ip "-$family" -o route show table all 2>/dev/null | awk -v expected="$expected" '
+                / congctl / {
+                    for (i=2; i<NF; i++) {
+                        if ($i!="congctl" || $(i-1)=="dev" || $(i-1)=="table") continue
+                        algo = $(i+1)=="lock" ? $(i+2) : $(i+1)
+                        if (algo!="" && algo!=expected && ++n<=8) print "  " $0
+                        break
+                    }
+                }
+                END { if (n>8) printf "  ... 另有 %d 条\n", n-8 }
+            '
+        ); then
+            ui_warn "无法检查 IPv$family 路由的 TCP 算法。"
+        elif [ -n "$overrides" ]; then
+            ui_warn "以下 IPv$family 路由指定了不同于默认值 $expected 的算法，匹配的连接可能受影响。"
+            printf '%s\n' "$overrides"
+        fi
+    done
+}
+
 bbr_diagnose() {
     local profile settings current qdisc config queues
     ui_info 'BBR 检查（只读，不安装软件、不加载模块、不修改参数）'
@@ -324,6 +412,8 @@ bbr_diagnose() {
     current=$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
     qdisc=$(bbr_sysctl -n net.core.default_qdisc 2>/dev/null || true)
     ui_info "新建 TCP 连接的默认算法: ${current:-无法读取}；默认队列: ${qdisc:-无法读取}"
+    bbr_report_loopback "$current"
+    bbr_report_routes "$current"
     for profile in boot system; do
         if settings=$(bbr_effective_settings "$profile"); then
             ui_info "持久配置 [$profile]（值及最终来源；boot=开机，system=sysctl --system）:"
@@ -335,9 +425,12 @@ bbr_diagnose() {
     if bbr_settings_healthy; then ui_ok 'BBR 默认算法、fq 默认值与持久配置一致。'
     else ui_warn 'BBR 运行值或持久配置尚未通过检查，可选择“启用/修复”查看原因并处理。'; fi
     if bbr_find_tool tc >/dev/null; then
-        if queues=$(bbr_run_tool tc -s qdisc show 2>&1); then
+        if queues=$(bbr_run_tool tc qdisc show 2>&1); then
             ui_info '实际接口队列:'
-            printf '%s\n' "${queues:-未列出队列}"
+            printf '%s\n' "${queues:-未列出队列}" | awk '
+                $1=="qdisc" && $4=="dev" && ($6=="root" || $6=="parent") { NF=($6=="root" ? 6 : 7) }
+                { print "  " $0 }
+            '
         else ui_warn "无法读取实际队列: $queues"; fi
     else ui_warn '缺少 tc（iproute2），暂时无法读取实际接口队列。'; fi
     ui_warn 'mq 多队列需看叶子队列；虚拟接口可能是 noqueue，不能仅凭根队列名称认定 BBR 失败。'
@@ -348,7 +441,7 @@ bbr_diagnose() {
 bbr_settings_menu() {
     local choice
     while true; do
-        printf '\nBBR 设置\n  1) 检查运行、持久配置与实际队列（只读）\n  2) 启用/修复 BBR 默认设置\n  0) 返回\n'
+        printf '\nBBR 设置\n  1) 检查默认值、持久配置和网卡队列，实测本机新连接（只读）\n  2) 启用/修复 BBR 默认设置\n  0) 返回\n'
         read -rp '请选择: ' choice || return 0
         case "$choice" in
             1) bbr_diagnose ;;
@@ -360,31 +453,45 @@ bbr_settings_menu() {
 }
 
 rollback_bbr() {
-    local backup="$1" old_algo="$2" old_qdisc="$3" failed=0 restore_tmp=""
-    bbr_sysctl -w "net.ipv4.tcp_congestion_control=$old_algo" >/dev/null 2>&1 || failed=1
+    local backup="$1" old_algo="$2" old_qdisc="$3" stage="${4:-config}" failed=0 restore_tmp=""
+    if [ "$stage" != qdisc ]; then
+        bbr_sysctl -w "net.ipv4.tcp_congestion_control=$old_algo" >/dev/null 2>&1 || failed=1
+        [ "$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "$old_algo" ] || failed=1
+    fi
     bbr_sysctl -w "net.core.default_qdisc=$old_qdisc" >/dev/null 2>&1 || failed=1
-    [ "$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = "$old_algo" ] || failed=1
     [ "$(bbr_sysctl -n net.core.default_qdisc 2>/dev/null)" = "$old_qdisc" ] || failed=1
-    if [ -f "$backup/config" ]; then
+    if [ "$stage" = config ] && [ -f "$backup/config" ]; then
         restore_tmp=$(mktemp "${BBR_SYSCTL_FILE}.restore.XXXXXX") || failed=1
         if [ -n "$restore_tmp" ]; then
             if ! cp -p -- "$backup/config" "$restore_tmp" || ! mv -fT -- "$restore_tmp" "$BBR_SYSCTL_FILE"; then failed=1; fi
             rm -f -- "$restore_tmp" || failed=1
         fi
-    else rm -f -- "$BBR_SYSCTL_FILE" || failed=1; fi
+    elif [ "$stage" = config ]; then rm -f -- "$BBR_SYSCTL_FILE" || failed=1; fi
     [ "$failed" -eq 0 ] || { ui_fail "BBR 回滚不完整，请检查 $backup。"; return 1; }
 }
 
 enable_bbr_auto() (
-    local variant old_algo old_qdisc backup tmp="" virt="" answer runtime_error conflict_result lock_fd armed=0
+    local variant old_algo old_qdisc backup tmp="" virt="" answer runtime_error conflict_result lock_fd stage=""
     # A subshell keeps these traps and the lock private to this operation.
+    bbr_apply_setting() {
+        local key="$1" value="$2" old="$3" previous="$stage" actual
+        # Arm before writing so a signal during sysctl also triggers rollback.
+        stage="$4"
+        if ! bbr_sysctl -w "$key=$value"; then
+            # Only a rejected write with an unchanged value can be skipped.
+            if actual=$(bbr_sysctl -n "$key") && [ "$actual" = "$old" ]; then stage="$previous"; fi
+            return 1
+        fi
+        actual=$(bbr_sysctl -n "$key") || return 1
+        [ "$actual" = "$value" ] || { printf '%s expected %s, got %s\n' "$key" "$value" "$actual"; return 1; }
+    }
     bbr_finish_transaction() {
         local result=$?
         trap - EXIT
         trap '' HUP INT TERM
         [ -z "$tmp" ] || rm -f -- "$tmp" || result=1
-        if [ "$armed" = 1 ]; then
-            if rollback_bbr "$backup" "$old_algo" "$old_qdisc"; then
+        if [ -n "$stage" ]; then
+            if rollback_bbr "$backup" "$old_algo" "$old_qdisc" "$stage"; then
                 ui_warn "BBR 操作未完成，已恢复运行值和原配置；日志及备份: $backup"
             else result=1; fi
         fi
@@ -435,16 +542,26 @@ enable_bbr_auto() (
     tmp=$(mktemp "${BBR_SYSCTL_FILE}.XXXXXX") || return 1
     if ! printf '# Managed by sec-toolbox; bbr name is not a version guarantee.\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = %s\n' "$variant" > "$tmp" || ! chmod 644 "$tmp"; then return 1; fi
     runtime_error="$backup/apply.log"
-    armed=1
-    if ! bbr_sysctl -w net.core.default_qdisc=fq >"$runtime_error" 2>&1 || ! bbr_sysctl -w "net.ipv4.tcp_congestion_control=$variant" >>"$runtime_error" 2>&1 || [ "$(bbr_sysctl -n net.core.default_qdisc 2>/dev/null)" != fq ] || [ "$(bbr_sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "$variant" ]; then
-        ui_fail 'BBR 参数应用或读回验证失败；实际 sysctl 日志:'
+    if ! bbr_apply_setting net.core.default_qdisc fq "$old_qdisc" qdisc >"$runtime_error" 2>&1; then
+        ui_fail '内核已注册 BBR，但默认队列 fq 写入或读回失败。请检查队列支持和修改权限。'
+        if [ -n "${BBR_FQ_MODULE_ERROR:-}" ]; then
+            printf '[modprobe sch_fq]\n%s\n' "$BBR_FQ_MODULE_ERROR" >> "$runtime_error"
+        fi
         cat "$runtime_error" >&2
         return 1
     fi
+    if ! bbr_apply_setting net.ipv4.tcp_congestion_control "$variant" "$old_algo" algorithm >>"$runtime_error" 2>&1; then
+        ui_fail "默认 TCP 算法 $variant 写入或读回失败。实际 sysctl 日志如下。"
+        cat "$runtime_error" >&2
+        return 1
+    fi
+    stage=config
     mv -fT -- "$tmp" "$BBR_SYSCTL_FILE" || return 1
     tmp=""
     bbr_settings_healthy || { ui_fail '提交后的运行值与持久配置验证失败，正在恢复。'; return 1; }
-    armed=0
-    ui_ok "新建 TCP 连接的默认算法已设为 $variant，fq 默认值及持久配置验证通过；备份: $backup"
-    ui_warn '已有连接和监听器可能沿用原算法；进入 BBR 检查可查看实际网卡队列。'
+    stage=""
+    ui_ok "默认算法 $variant、默认队列 fq 及持久配置验证通过。备份位于 $backup"
+    bbr_report_loopback "$variant"
+    bbr_report_routes "$variant"
+    ui_warn '公网连接可能受应用或路由设置影响，已有连接和监听器也可能沿用原算法。'
 )

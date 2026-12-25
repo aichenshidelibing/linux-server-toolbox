@@ -259,7 +259,7 @@ echo 'PASS: sysctl and modprobe work without sbin in PATH'
     BBR_MODULE_ROOT="$TMP/kernel-modules" BBR_BOOT_ROOT="$TMP/kernel-boot" BBR_PROC_ROOT="$TMP/kernel-proc"
     fixture_kernel=6.1.0-fixture-amd64
     mkdir -p "$BBR_MODULE_ROOT/$fixture_kernel" "$BBR_BOOT_ROOT" "$BBR_PROC_ROOT/sys/kernel"
-    tools_ready=0 files_present=1 stale_index=0 permission_denied=0 interface_error=0
+    tools_ready=0 files_present=1 stale_index=0 permission_denied=0 interface_error=0 fq_missing=0
     available='reno cubic' installed_tools='' apt_calls='' updates=0 repair_target=''
     uname() { printf '%s\n' "$fixture_kernel"; }
     bbr_find_tool() {
@@ -283,7 +283,10 @@ echo 'PASS: sysctl and modprobe work without sbin in PATH'
                 printf '%s\n' "$available";;
             modprobe)
                 [ "$tools_ready" = 1 ] || return 127
-                [ "$2" != sch_fq ] || return 0
+                if [ "$2" = sch_fq ]; then
+                    [ "$fq_missing" = 1 ] || return 0
+                    echo 'fixture: sch_fq module missing' >&2; return 1
+                fi
                 if [ "$permission_denied" = 1 ]; then echo 'modprobe: ERROR: Operation not permitted' >&2; return 1; fi
                 if [ "$2" = tcp_bbr ] && [ "$files_present" = 1 ]; then available='reno cubic bbr'; return 0; fi
                 echo "modprobe: FATAL: Module $2 not found in directory $BBR_MODULE_ROOT/$fixture_kernel" >&2
@@ -304,6 +307,12 @@ echo 'PASS: sysctl and modprobe work without sbin in PATH'
     eq "$installed_tools" 'procps kmod' 'minimal image dependencies'
     eq "$apt_calls" '' 'loaded BBR needs no kernel package'
     eq "$(available_bbr_variants)" bbr 'registration after module load'
+    fq_missing=1
+    prepare_bbr_kernel
+    [[ "$BBR_FQ_MODULE_ERROR" == *'sch_fq module missing'* ]] || fail 'lost queue module error'
+    [[ "$BBR_MODULE_ERROR" != *sch_fq* ]] || fail 'queue error misattributed to TCP module'
+    eq "$apt_calls" '' 'queue module error does not reinstall registered TCP modules'
+    fq_missing=0
     for spec in 'debian 12 6.1.0-fixture-amd64' 'debian 13 6.12.0-fixture-amd64' 'ubuntu 24.04 6.8.0-fixture-generic'; do
         read -r SEC_PLATFORM SEC_OS_VERSION fixture_kernel <<< "$spec"
         mkdir -p "$BBR_MODULE_ROOT/$fixture_kernel"
@@ -405,6 +414,8 @@ echo 'PASS: minimal-image dependencies, Debian 12/13 exact ABI repair, Ubuntu ex
     bbr_find_tool() {
         case "$1" in
             flock) command -v flock;;
+            python3) [ -f "$BBR_FIXTURE/state/probe" ] && printf 'python3\n';;
+            ip) [ -f "$BBR_FIXTURE/state/routes-4" ] && printf 'ip\n';;
             sysctl|systemd-detect-virt|tc|modprobe) printf '%s\n' "$1";;
             *) return 1;;
         esac
@@ -444,12 +455,21 @@ echo 'PASS: minimal-image dependencies, Debian 12/13 exact ABI repair, Ubuntu ex
         case "$tool" in
             sysctl) bbr_fixture_sysctl "$@";;
             flock) command flock "$@";;
+            python3) [ -s "$BBR_FIXTURE/state/probe" ] && cat "$BBR_FIXTURE/state/probe";;
             systemd-detect-virt) cat "$BBR_FIXTURE/state/container";;
-            tc) [ "$*" = '-s qdisc show' ] || fail "unexpected tc call: $*"; cat "$BBR_FIXTURE/state/queues";;
+            tc) [ "$*" = 'qdisc show' ] || fail "unexpected tc call: $*"; cat "$BBR_FIXTURE/state/queues";;
+            ip) case "$*" in
+                    '-4 -o route show table all'|'-6 -o route show table all') cat "$BBR_FIXTURE/state/routes$1";;
+                    *) fail "unexpected ip call: $*";;
+                esac;;
             *) fail "unexpected settings tool: $tool $*";;
         esac
     }
-    prepare_bbr_kernel() { printf 'prepare_bbr_kernel\n' >> "$BBR_FIXTURE/mutations.log"; bbr_available; }
+    prepare_bbr_kernel() {
+        printf 'prepare_bbr_kernel\n' >> "$BBR_FIXTURE/mutations.log"
+        BBR_FQ_MODULE_ERROR='fixture: sch_fq module missing'
+        bbr_available
+    }
 
     # Use actual sysctl.d precedence and the real parser, including planned files.
     bbr_fixture_reset
@@ -493,6 +513,8 @@ echo 'PASS: minimal-image dependencies, Debian 12/13 exact ABI repair, Ubuntu ex
 
     bbr_fixture_reset
     enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/enable.log" 2>&1 || { cat "$BBR_FIXTURE/enable.log"; fail 'BBR enable failed'; }
+    grep -q '回环未验证' "$BBR_FIXTURE/enable.log" || fail 'missing Python silently treated as verified'
+    if grep -q 'sch_fq module missing' "$BBR_FIXTURE/enable.log"; then fail 'working fq rejected due to module lookup'; fi
     eq "$(cat "$BBR_FIXTURE/state/algo")" bbr3 'preferred registered algorithm'
     eq "$(cat "$BBR_FIXTURE/state/qdisc")" fq 'default qdisc'
     grep -q '= bbr3$' "$BBR_SYSCTL_FILE" || fail 'algorithm persistence missing'
@@ -504,12 +526,38 @@ echo 'PASS: minimal-image dependencies, Debian 12/13 exact ABI repair, Ubuntu ex
     eq "$(choose_bbr_algorithm)" bbr 'preserve existing generic BBR whose generation is unknown'
     echo 'PASS: BBR selects registered algorithms, verifies persistence and tolerates repeated enablement'
 
+    for probe in 'bbr3 bbr3' 'bbr3 cubic' 'cubic bbr3' 'bbr3' ''; do
+        bbr_fixture_reset
+        printf '%s' "$probe" > "$BBR_FIXTURE/state/probe"
+        case "$probe" in
+            'bbr3 bbr3') expected='回环实测通过';;
+            'bbr3'|'') expected='回环未验证';;
+            *) expected='与默认算法不一致';;
+        esac
+        enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/enable.log" 2>&1 || fail "probe [$probe] failed configuration"
+        bbr_settings_healthy || fail "probe [$probe] rolled back verified settings"
+        : > "$BBR_FIXTURE/mutations.log"
+        bbr_diagnose > "$BBR_FIXTURE/diagnose.log" 2>&1 || fail "probe [$probe] failed diagnosis"
+        [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'diagnostic probe modified settings'
+        for log in enable diagnose; do
+            grep -q "$expected" "$BBR_FIXTURE/$log.log" || fail "$log missed probe result [$probe]"
+            if [ "$probe" != 'bbr3 bbr3' ] && grep -q '回环实测通过' "$BBR_FIXTURE/$log.log"; then fail "$log falsely verified [$probe]"; fi
+        done
+    done
+    echo 'PASS: TCP diagnosis checks both loopback endpoints and preserves verified settings when probing fails'
+
     for failure_mode in fail-stage-write fail-publish fail-fq fail-algo mismatch-qdisc mismatch-algo; do
         for original in absent managed; do
             bbr_fixture_reset
             if [ "$original" = managed ]; then bbr_fixture_managed; cp "$BBR_SYSCTL_FILE" "$BBR_FIXTURE/original.conf"; fi
             printf '%s\n' "$failure_mode" > "$BBR_FIXTURE/state/mode"
             if enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/failure.log" 2>&1; then fail "$failure_mode ($original) accepted"; fi
+            if [ "$failure_mode" = fail-fq ]; then
+                grep -q 'sch_fq module missing' "$BBR_FIXTURE/failure.log" || fail 'queue write failure omitted module error'
+                eq "$(grep '^-w ' "$BBR_FIXTURE/mutations.log")" '-w net.core.default_qdisc=fq' 'queue rejection must not rewrite unchanged sysctls'
+            elif [ "$failure_mode" = fail-algo ] && grep -q 'sch_fq module missing' "$BBR_FIXTURE/failure.log"; then
+                fail 'algorithm write failure blamed on queue module'
+            fi
             bbr_fixture_unchanged "$failure_mode ($original)"
         done
     done
@@ -568,15 +616,35 @@ echo 'PASS: minimal-image dependencies, Debian 12/13 exact ABI repair, Ubuntu ex
     bbr_fixture_reset
     printf 'qdisc mq 0: dev eth0 root\nqdisc fq 0: dev eth0 parent :1\nqdisc noqueue 0: dev lo root\n' > "$BBR_FIXTURE/state/queues"
     bbr_diagnose > "$BBR_FIXTURE/diagnose.log" 2>&1 || fail 'read-only BBR diagnosis failed'
+    grep -q '回环未验证' "$BBR_FIXTURE/diagnose.log" || fail 'diagnosis did not flag missing Python'
     grep -q 'qdisc mq ' "$BBR_FIXTURE/diagnose.log" || fail 'multi-queue status omitted'
     grep -q 'qdisc noqueue ' "$BBR_FIXTURE/diagnose.log" || fail 'virtual noqueue status omitted'
     [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'diagnosis modified runtime or installed tools'
     if grep -Eq '^(modprobe|apt-get|sysctl -w|flock) ' "$BBR_FIXTURE/tools.log"; then fail 'diagnosis used a mutating tool'; fi
     bbr_fixture_unchanged 'read-only diagnosis'
+    printf 'cubic cubic\n' > "$BBR_FIXTURE/state/probe"
     bbr_settings_menu <<< $'1\n0' > "$BBR_FIXTURE/menu.log" 2>&1 || fail 'BBR settings menu failed'
     grep -q 'qdisc mq ' "$BBR_FIXTURE/menu.log" || fail 'BBR settings menu did not run diagnosis'
+    grep -q 'cubic.*尚未使用 BBR' "$BBR_FIXTURE/menu.log" || fail 'matching cubic sockets misreported'
     [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'diagnostic menu modified runtime'
     echo 'PASS: BBR diagnosis/menu are read-only and display mq/noqueue interfaces'
+
+    bbr_fixture_reset
+    route4='192.0.2.0/24 dev eth0 table 100 congctl lock cubic'
+    route6='2001:db8:1::/64 dev eth1 metric 256 congctl reno pref medium'
+    printf '%s\n' "$route4" '203.0.113.0/24 dev eth0' > "$BBR_FIXTURE/state/routes-4"
+    printf '%s\n' "$route6" '2001:db8:2::/64 dev eth1 congctl lock bbr3' > "$BBR_FIXTURE/state/routes-6"
+    enable_bbr_auto <<< 'ENABLE BBR' > "$BBR_FIXTURE/enable.log" 2>&1 || fail 'route override blocked BBR configuration'
+    : > "$BBR_FIXTURE/mutations.log"
+    bbr_diagnose > "$BBR_FIXTURE/diagnose.log" 2>&1 || fail 'route diagnosis failed'
+    for log in enable diagnose; do
+        grep -Fq "$route4" "$BBR_FIXTURE/$log.log" || fail "$log missed locked IPv4 override"
+        grep -Fq "$route6" "$BBR_FIXTURE/$log.log" || fail "$log missed IPv6 override"
+        if grep -Fq -e '203.0.113.0/24' -e '2001:db8:2::/64' "$BBR_FIXTURE/$log.log"; then fail "$log flagged unrelated routes"; fi
+    done
+    if grep '^ip ' "$BBR_FIXTURE/tools.log" | grep -Ev '^ip -[46] -o route show table all$'; then fail 'unexpected route operation'; fi
+    [ ! -s "$BBR_FIXTURE/mutations.log" ] || fail 'route diagnosis modified settings'
+    echo 'PASS: BBR shows only IPv4/IPv6 routes overriding the selected algorithm and leaves routes alone'
 )
 
 # Installer downloads only the adapter chosen by OS detection.
